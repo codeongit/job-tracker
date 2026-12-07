@@ -1697,6 +1697,9 @@ window.addEventListener('workspace-offline', () => {
   if (state) statusRender();
   notify('本机服务暂时不可用，当前显示浏览器只读缓存。草稿可保留，正式修改须等待服务恢复。');
 });
+window.addEventListener('workspace-reconnected', () => {
+  if (state) statusRender();
+});
 $('#app-version').textContent = `v${APP_VERSION}`;
 $('#date-label').textContent = new Date().toLocaleDateString('zh-CN', {
   month: 'long',

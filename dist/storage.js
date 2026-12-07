@@ -22,6 +22,7 @@ function service() {
       updateCachedState(() => workspace, { emit: false, ...options }),
     onCacheFailure: () => window.dispatchEvent(new Event('workspace-cache-failed')),
     onOffline: () => window.dispatchEvent(new Event('workspace-offline')),
+    onReconnect: () => window.dispatchEvent(new Event('workspace-reconnected')),
   }));
 }
 function database() {

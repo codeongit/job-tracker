@@ -464,6 +464,54 @@ test('读取失败和服务端跳过写入后，再聚焦仍能重试并确认�
   assert.match(client.status().message, /独立备份已保存/);
 });
 
+test('自动备份进行中点击立即备份会等待强制写入，期间的新草稿仍获后续备份', async (t) => {
+  const env = browserEnvironment(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const state = workspace();
+  const drafts = [];
+  const automaticWrite = Promise.withResolvers();
+  const manualWrite = Promise.withResolvers();
+  const api = service(async (call) => {
+    if (call.method !== 'PUT') return;
+    const count = api.puts().length;
+    if (count === 1) await automaticWrite.promise;
+    if (count === 2) await manualWrite.promise;
+  });
+  const client = env.track(
+    createDiskBackup({
+      readWorkspace: async () => copy(state),
+      readDrafts: () => copy(drafts),
+      fetcher: api.fetcher,
+      delay: 10,
+    }),
+  );
+  client.start();
+  await settle();
+  assert.equal(api.puts().length, 1);
+  let finished = false;
+  const clicked = Promise.all([client.run(), client.run()]).then(() => {
+    finished = true;
+  });
+  await settle();
+  assert.equal(finished, false);
+  assert.equal(api.puts().length, 1);
+  automaticWrite.resolve();
+  await settle();
+  assert.equal(api.puts().length, 2, '内容未变也应执行已请求的手动备份');
+  assert.equal(finished, false, '手动调用须等到服务回执');
+  drafts.push(draft());
+  env.window.dispatchEvent(new Event('drafts-saved'));
+  t.mock.timers.tick(10);
+  await settle();
+  assert.equal(api.puts().length, 2);
+  manualWrite.resolve();
+  await clicked;
+  t.mock.timers.tick(10);
+  await settle();
+  assert.equal(api.puts().length, 3);
+  assert.deepEqual(api.puts()[2].body.backup.drafts, drafts);
+});
+
 test('stop发生在进行中的备份结束前，也不再调度积压的自动备份', async (t) => {
   const env = browserEnvironment(t);
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date(stamp) });

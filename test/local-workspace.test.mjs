@@ -29,6 +29,7 @@ function fixture({
     cache = copy(cached),
     cacheWrites = 0,
     offline = 0,
+    reconnected = 0,
     cacheFailures = 0;
   const metadata = new Map(),
     calls = [];
@@ -77,6 +78,7 @@ function fixture({
       cache = copy(next);
     },
     onOffline: () => offline++,
+    onReconnect: () => reconnected++,
     onCacheFailure: () => cacheFailures++,
   });
   return {
@@ -89,6 +91,9 @@ function fixture({
     },
     get offline() {
       return offline;
+    },
+    get reconnected() {
+      return reconnected;
     },
     get cacheFailures() {
       return cacheFailures;
@@ -155,6 +160,27 @@ test('并发显示读取共用同一请求，未变版本复用只读工作区�
   assert.equal(f.calls.at(-1).headers['If-None-Match'], undefined);
 });
 
+test('本机会话更新时仍按工作区版本检查显示快照', async () => {
+  let session = '1'.repeat(64);
+  const tag = '"unchanged"';
+  const f = fixture({
+    custom(call, { envelope }) {
+      if (call.path === './__local/session')
+        return response({ localWorkspaceEnabled: true, session });
+      if (call.headers['X-Job-Tracker-Session'] !== session) return response({}, 403);
+      const same = call.headers['If-None-Match'] === tag;
+      return {
+        ...response(same ? null : envelope(), same ? 304 : 200),
+        headers: new Headers({ ETag: tag }),
+      };
+    },
+  });
+  const first = await f.client.readForDisplay();
+  session = '2'.repeat(64);
+  assert.strictEqual(await f.client.readForDisplay(), first);
+  assert.equal(f.cacheWrites, 1);
+});
+
 test('写命令前后的两个显示读取分别看到提交前后的正式版本', async () => {
   const next = populatedWorkspace();
   const f = fixture({
@@ -208,6 +234,9 @@ test('显示读取离线回退并标记状态，恢复连接后只复用当前�
   unavailable = false;
   assert.equal(await f.client.readForDisplay(), first);
   assert.equal(f.client.status().offline, false);
+  assert.equal(f.reconnected, 1, '304 恢复后须通知页头重新启用同步');
+  assert.equal(await f.client.readForDisplay(), first);
+  assert.equal(f.reconnected, 1);
   unavailable = true;
   f.replaceCache(populatedWorkspace());
   const otherCachedState = await f.client.readForDisplay();

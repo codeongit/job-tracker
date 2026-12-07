@@ -14,7 +14,8 @@ export function createDiskBackup({
   let session = null,
     timer = null,
     interval = null,
-    running = false,
+    running = null,
+    pendingManual = null,
     stopped = false,
     again = false,
     lastCheck = null,
@@ -106,13 +107,7 @@ export function createDiskBackup({
       update({ available: true, error: '', message: result.reason || '本次未写入磁盘备份。' });
     }
   }
-  async function run(force = false) {
-    if (!local) return;
-    if (running) {
-      again = true;
-      return;
-    }
-    running = true;
+  async function backup(force) {
     try {
       const execute = () => perform(force);
       if (navigator.locks) await navigator.locks.request('job-tracker-disk-backup', execute);
@@ -125,13 +120,33 @@ export function createDiskBackup({
           ? '无法连接本机服务，请启动服务后重试。'
           : error.message;
       update({ error: message, message: `独立备份未完成：${message} 本机记录与草稿仍保留。` });
-    } finally {
-      running = false;
-      if (again) {
-        again = false;
-        schedule();
-      }
     }
+  }
+  function run(force = false) {
+    if (!local) return Promise.resolve();
+    if (running) {
+      if (!force) {
+        again = true;
+        return running;
+      }
+      // Clicks while a write is in flight share the next explicit backup and
+      // wait for its result, even if the current write saved identical content.
+      pendingManual ??= running.then(() => {
+        pendingManual = null;
+        return run(true);
+      });
+      return pendingManual;
+    }
+    running = Promise.resolve()
+      .then(() => backup(force))
+      .finally(() => {
+        running = null;
+        if (again) {
+          again = false;
+          if (!pendingManual) schedule();
+        }
+      });
+    return running;
   }
   function schedule() {
     if (!local || timer || stopped) return;

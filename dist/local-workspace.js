@@ -19,6 +19,7 @@ export function createLocalWorkspaceClient({
   makeId = () => crypto.randomUUID(),
   onCacheFailure = () => {},
   onOffline = () => {},
+  onReconnect = () => {},
 } = {}) {
   const local = ['localhost', '127.0.0.1'].includes(hostname);
   const authorityKey = 'job-tracker-local-authority-v1';
@@ -30,6 +31,13 @@ export function createLocalWorkspaceClient({
     displayTail = null,
     offline = false;
   const preparedImports = new WeakMap();
+
+  function markConnected() {
+    if (offline) {
+      offline = false;
+      onReconnect();
+    }
+  }
 
   function authority() {
     const raw = authorityStorage?.getItem(authorityKey);
@@ -119,7 +127,13 @@ export function createLocalWorkspaceClient({
     if (response.status === 403 && refresh) {
       session = '';
       await discover();
-      return request(path, { method, body, refresh: false, replay });
+      return request(path, {
+        method,
+        body,
+        refresh: false,
+        replay,
+        previous: previous && authorityMatches(previous.workspaceId) ? previous : null,
+      });
     }
     const etag = response.headers?.get('etag');
     if (response.status === 304) {
@@ -193,7 +207,7 @@ export function createLocalWorkspaceClient({
     let envelope = await request('./__local/workspace', { previous });
     if (previous && envelope === previous) {
       if (authorityMatches(previous.workspaceId)) {
-        offline = false;
+        markConnected();
         return previous;
       }
       // The browser may have switched authorities while this request was in flight.
@@ -227,7 +241,7 @@ export function createLocalWorkspaceClient({
         );
     }
     rememberAuthority(envelope.workspaceId);
-    offline = false;
+    markConnected();
     const cached = await cache(envelope);
     if (forDisplay) {
       if (!cached) envelope.etag = '';
@@ -347,7 +361,7 @@ export function createLocalWorkspaceClient({
     if (envelope.replayed) envelope = await request('./__local/workspace');
     if (needsPreflight) preparedImports.delete(prepared);
     rememberAuthority(envelope.workspaceId);
-    offline = false;
+    markConnected();
     await cache(envelope, needsPreflight ? '切换本机正式工作区前' : '');
     return envelope.workspace;
   }
