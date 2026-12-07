@@ -36,6 +36,18 @@ test('保存忽略后同步标记识别记录变化，并保留行和字段顺�
   state.base = structuredClone(state.data);
   application.deletedAt = '2026-11-01T00:00:00.000Z';
   assert.match(html(), />本机已保存，待同步</);
+
+  // Existing sync comparison keeps the relative order of IDs with equal sort keys.
+  const restored = initialWorkspace();
+  restored.data.opportunities = [
+    { id: '\u00e9', company: '示例甲', role: '岗位', stage: '待联系' },
+    { id: 'e\u0301', company: '示例乙', role: '岗位', stage: '待联系' },
+  ];
+  restored.base.opportunities = [...restored.data.opportunities].reverse();
+  assert.match(
+    settingsView({ state: restored, bossStatus: { available: false } }),
+    />本机已保存，待同步</,
+  );
 });
 
 test('本机消费异常结束后保留失败提示，不显示全部正常', () => {

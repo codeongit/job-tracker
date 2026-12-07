@@ -125,11 +125,12 @@ export const today = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
+const compareRecordIds = (a, b) => a.id.localeCompare(b.id);
 export function canonical(value) {
   if (value === undefined) return 'undefined';
   if (Array.isArray(value)) {
     const rows = value.every((x) => x && typeof x === 'object' && typeof x.id === 'string')
-      ? [...value].sort((a, b) => a.id.localeCompare(b.id))
+      ? [...value].sort(compareRecordIds)
       : value;
     return `[${rows.map(canonical).join(',')}]`;
   }
@@ -141,18 +142,20 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 export const equal = (a, b) => canonical(a) === canonical(b);
-// Validated data has unique record IDs and flat text fields. Row order is not
-// a sync change, and checking the badge need not serialize two full datasets.
+// Validated records have flat text fields. Match canonical's stable ordering
+// when IDs are out of sequence without serializing either dataset.
 export function hasDataChanges(data, base) {
   if (data.schemaVersion !== base.schemaVersion) return true;
   return GROUPS.some((group) => {
-    const current = data[group],
+    let current = data[group],
       previous = base[group];
     if (current.length !== previous.length) return true;
-    const byId = new Map(previous.map((row) => [row.id, row]));
-    return current.some((row) => {
-      const prior = byId.get(row.id);
-      if (!prior) return true;
+    if (current.some((row, index) => row.id !== previous[index].id)) {
+      current = [...current].sort(compareRecordIds);
+      previous = [...previous].sort(compareRecordIds);
+    }
+    return current.some((row, index) => {
+      const prior = previous[index];
       const keys = Object.keys(row);
       return (
         keys.length !== Object.keys(prior).length || keys.some((key) => row[key] !== prior[key])
@@ -165,9 +168,7 @@ export function serialize(data) {
     JSON.stringify(
       {
         schemaVersion: DATA_VERSION,
-        ...Object.fromEntries(
-          GROUPS.map((g) => [g, [...data[g]].sort((a, b) => a.id.localeCompare(b.id))]),
-        ),
+        ...Object.fromEntries(GROUPS.map((g) => [g, [...data[g]].sort(compareRecordIds)])),
       },
       null,
       2,
