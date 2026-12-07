@@ -141,6 +141,25 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 export const equal = (a, b) => canonical(a) === canonical(b);
+// Validated data has unique record IDs and flat text fields. Row order is not
+// a sync change, and checking the badge need not serialize two full datasets.
+export function hasDataChanges(data, base) {
+  if (data.schemaVersion !== base.schemaVersion) return true;
+  return GROUPS.some((group) => {
+    const current = data[group],
+      previous = base[group];
+    if (current.length !== previous.length) return true;
+    const byId = new Map(previous.map((row) => [row.id, row]));
+    return current.some((row) => {
+      const prior = byId.get(row.id);
+      if (!prior) return true;
+      const keys = Object.keys(row);
+      return (
+        keys.length !== Object.keys(prior).length || keys.some((key) => row[key] !== prior[key])
+      );
+    });
+  });
+}
 export function serialize(data) {
   return (
     JSON.stringify(

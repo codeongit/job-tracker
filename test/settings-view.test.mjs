@@ -16,6 +16,28 @@ import {
 } from '../dist/settings-guidance.js';
 import { bossApplicationId } from '../dist/source-identity.js';
 
+test('保存忽略后同步标记识别记录变化，并保留行和字段顺序无关的比较', () => {
+  const state = initialWorkspace();
+  state.lastSync = '2026-10-01T00:00:00.000Z';
+  state.data.sourceApplications = [
+    { id: 'a', status: 'waiting', reason: 'missing_job_details' },
+    { id: 'b', status: 'review', reason: 'identity_conflict' },
+  ];
+  state.base.sourceApplications = [
+    { reason: 'identity_conflict', status: 'review', id: 'b' },
+    { reason: 'missing_job_details', status: 'waiting', id: 'a' },
+  ];
+  const html = () => settingsView({ state, bossStatus: { available: false } });
+  assert.match(html(), />已同步</);
+  const application = state.data.sourceApplications[0];
+  application.status = 'protected';
+  application.reason = 'user_ignored_unresolved_observation';
+  assert.match(html(), />本机已保存，待同步</);
+  state.base = structuredClone(state.data);
+  application.deletedAt = '2026-11-01T00:00:00.000Z';
+  assert.match(html(), />本机已保存，待同步</);
+});
+
 test('本机消费异常结束后保留失败提示，不显示全部正常', () => {
   const html = bossIntegrationView({
     available: true,

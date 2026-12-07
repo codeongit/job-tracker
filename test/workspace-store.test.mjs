@@ -38,6 +38,56 @@ function changed(current, commandId = 'edit-1') {
   };
 }
 
+test('已确认工作区与写入钩子及客户端返回值隔离，精确重放仍核对磁盘提交', async (t) => {
+  const { store } = await fixture(t, {
+    beforeCommit: async (stage, commit) => {
+      if (stage === 'after_head') commit.workspace.config.owner = 'hook-copy';
+    },
+  });
+  const command = imported();
+  const saved = await store.execute(command);
+  const expectedOwner = command.payload.workspace.config.owner;
+  assert.equal(saved.workspace.config.owner, expectedOwner);
+  saved.workspace.config.owner = 'command-copy';
+  const current = await store.read();
+  assert.equal(current.workspace.config.owner, expectedOwner);
+  current.workspace.config.owner = 'read-copy';
+  const replay = await store.execute(command);
+  assert.equal(replay.workspace.config.owner, expectedOwner);
+  replay.workspace.config.owner = 'replay-copy';
+  assert.equal((await store.read()).workspace.config.owner, expectedOwner);
+});
+
+test('新候选的工作区版本超限时，正式指针和可读取的工作区仍指向上次提交', async (t) => {
+  const { store } = await fixture(t);
+  const workspace = initialWorkspace();
+  workspace.generation = Number.MAX_SAFE_INTEGER;
+  const first = await store.execute(imported(workspace));
+  await assert.rejects(
+    store.execute({
+      commandId: 'edit-at-generation-limit',
+      expectedRevision: first.revision,
+      type: 'edit_data',
+      payload: {
+        changes: [
+          {
+            group: 'opportunities',
+            record: { id: 'job-limit', company: '合成公司', role: '合成岗位', stage: '已触达' },
+          },
+        ],
+        releaseFields: [],
+        reason: '合成编辑',
+      },
+    }),
+    /工作区状态无效/,
+  );
+  const current = await store.read();
+  assert.equal(current.hash, first.hash);
+  assert.equal(current.revision, first.revision);
+  assert.deepEqual(current.workspace, first.workspace);
+  assert.equal((await readdir(store.commits)).length, 1);
+});
+
 test('正式工作区以完整不可变提交和HEAD持久化，命令回执跨重启幂等', async (t) => {
   const { root, store } = await fixture(t);
   assert.equal((await store.read()).workspace, null);

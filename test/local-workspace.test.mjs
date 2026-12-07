@@ -20,6 +20,7 @@ function fixture({
   hostname = '127.0.0.1',
   custom,
   brokenCache = false,
+  beforeCacheWrite,
   authorityValue = '',
   storageVersion = 1,
   makeId,
@@ -74,6 +75,7 @@ function fixture({
     readCache: async () => copy(cache),
     writeCache: async (next) => {
       cacheWrites++;
+      if (beforeCacheWrite) await beforeCacheWrite(next);
       if (brokenCache) throw new Error('quota');
       cache = copy(next);
     },
@@ -842,6 +844,58 @@ test('忽略已显示的等待项在确认前及提交前各核对正式版本�
   assert.equal(f.cacheWrites, 2);
   assert.equal(result.ignored, 1);
   assert.deepEqual(bossWaitingItems(f.cache.data), []);
+});
+
+test('忽略回包立即交付只读结果，后续读取等待缓存事务并独立报告失败', async (t) => {
+  for (const cacheFails of [false, true]) {
+    await t.test(cacheFails ? '缓存失败' : '缓存成功', async () => {
+      const original = waitingBossWorkspace();
+      const saved = copy(original);
+      saved.generation++;
+      Object.assign(saved.data.sourceApplications[0], {
+        status: 'protected',
+        reason: 'user_ignored_unresolved_observation',
+      });
+      const started = Promise.withResolvers();
+      const finish = Promise.withResolvers();
+      const f = fixture({
+        initial: original,
+        cached: original,
+        async beforeCacheWrite(next) {
+          if (next.generation !== saved.generation) return;
+          started.resolve();
+          await finish.promise;
+          if (cacheFails) throw new Error('quota');
+        },
+        custom(call, { publish }) {
+          if (call.method === 'POST') return response(publish({ workspace: saved, revision: 2 }));
+        },
+      });
+      const result = f.client.ignoreBossObservations([original.data.sourceApplications[0].id], 1);
+      await started.promise;
+      // A follow-up display read must remain behind the in-flight cache write.
+      const reads = f.calls.length;
+      const next = f.client.readForDisplay();
+      try {
+        const visible = await Promise.race([
+          result,
+          new Promise((resolve) => setImmediate(() => resolve(null))),
+        ]);
+        assert.deepEqual(visible, saved);
+        assert.ok(Object.isFrozen(visible.data.sourceApplications[0]));
+        assert.equal(f.calls.length, reads);
+        assert.deepEqual(f.cache, original);
+        assert.equal(f.cacheFailures, 0);
+      } finally {
+        finish.resolve();
+        await next;
+      }
+      assert.deepEqual(await result, saved);
+      assert.deepEqual(f.cache, cacheFails ? original : saved);
+      assert.equal(f.cacheFailures, cacheFails ? 2 : 0);
+      assert.equal(f.calls.filter((call) => call.method === 'POST').length, 1);
+    });
+  }
 });
 
 test('忽略核对从正式快照显示最新观察，并将同一版本绑定到所选等待项命令', async () => {

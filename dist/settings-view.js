@@ -9,7 +9,7 @@ import {
   bossWaitingReviewCandidates,
 } from './boss/application/integration.js';
 import { BOSS_OBSERVATION_REASONS } from './boss/rules/attribution.js';
-import { live, serialize, equal } from './model.js';
+import { live, serialize, hasDataChanges } from './model.js';
 import { isDisplaySnapshot } from './display-snapshot.js';
 import { isIgnoredObservation, sourceReviewCounts } from './source-ledger.js';
 import {
@@ -664,7 +664,7 @@ export function settingsView({
   bossFeedback,
   bossDetailReview,
   persistence = {},
-  dirty = !equal(state.data, state.base),
+  dirty = hasDataChanges(state.data, state.base),
 }) {
   const c = state.config;
   const local = persistence.local || bossStatus?.serverManaged;

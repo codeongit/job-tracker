@@ -435,6 +435,7 @@ export function createLocalWorkspaceClient({
   // A null command is a no-op; response retries stay inside request() so the
   // same command ID, revision and payload are never recomputed after delivery.
   async function runCommand(prepare, expectedRevision) {
+    let committedCacheWrite;
     const execute = async () => {
       if (!(await active())) return null;
       const current = await load(expectedRevision !== undefined);
@@ -463,11 +464,16 @@ export function createLocalWorkspaceClient({
         );
       }
       if (committed.replayed) committed = await request('./__local/workspace');
-      await cache(committed);
+      if (command.type === 'ignore_boss_observations') {
+        // The service has committed. Deliver the verified snapshot to the UI
+        // while the same serial queue finishes updating its offline copy.
+        freezeWorkspaceForDisplay(committed.workspace);
+        committedCacheWrite = cache(committed);
+      } else await cache(committed);
       return committed.workspace;
     };
     const job = chain.then(execute);
-    chain = job.catch(() => {});
+    chain = job.then(() => committedCacheWrite).catch(() => {});
     return job;
   }
 

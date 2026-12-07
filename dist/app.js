@@ -22,13 +22,12 @@ import { createBackup } from './workspace.js';
 import { APP_VERSION } from './version.js';
 import { MAX_BACKUP_BYTES, utf8Bytes } from './limits.js';
 import { createViews } from './views.js';
-import { freezeWorkspaceForDisplay } from './display-snapshot.js';
 import { findCompanyMatches, getFilteredOpportunities } from './jobs.js';
 import { addCalendarDays, getTaskDefaults } from './planning.js';
 import { applyTaskChoice, applyVerificationChoice } from './today.js';
 import {
   STAGES,
-  GROUPS,
+  hasDataChanges,
   READ_STATES,
   getOpportunityStatus,
   getResumeLinkedStatus,
@@ -277,9 +276,7 @@ const syncChanges = new WeakMap();
 function hasSyncChanges() {
   if (!syncChanges.has(state)) {
     const { data, base } = state;
-    const changed =
-      GROUPS.some((group) => data[group].length !== base[group].length) || !equal(data, base);
-    syncChanges.set(state, changed);
+    syncChanges.set(state, hasDataChanges(data, base));
   }
   return syncChanges.get(state);
 }
@@ -1447,7 +1444,7 @@ document.addEventListener('click', async (e) => {
           },
         });
         if (!result) return;
-        state = freezeWorkspaceForDisplay(result.state);
+        state = result.state;
         beginBossCheck(result.applicationIds, `已忽略 ${result.ignored} 项等待观察`, false);
         bossIgnoreSelected.clear();
         channel?.postMessage('changed');
