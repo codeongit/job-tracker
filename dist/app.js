@@ -26,6 +26,7 @@ import { addCalendarDays, getTaskDefaults } from './planning.js';
 import { applyTaskChoice, applyVerificationChoice } from './today.js';
 import {
   STAGES,
+  GROUPS,
   READ_STATES,
   getOpportunityStatus,
   getResumeLinkedStatus,
@@ -43,6 +44,7 @@ import {
 } from './model.js';
 import {
   readState,
+  readStateForDisplay,
   editData,
   saveSnapshot,
   readRawState,
@@ -133,7 +135,7 @@ const drafts = createDraftManager({
   },
 });
 const diskBackup = createDiskBackup({
-  readWorkspace: readState,
+  readWorkspace: readStateForDisplay,
   readDrafts: () => drafts.store.list(),
   onStatus: (status) => {
     const el = $('#disk-backup-status');
@@ -268,8 +270,19 @@ async function change(transform, reason, savedDraft) {
   render();
   return warning || '';
 }
+// Page state is replaced on every edit. Reuse the comparison while navigating that snapshot.
+const syncChanges = new WeakMap();
+function hasSyncChanges() {
+  if (!syncChanges.has(state)) {
+    const { data, base } = state;
+    const changed =
+      GROUPS.some((group) => data[group].length !== base[group].length) || !equal(data, base);
+    syncChanges.set(state, changed);
+  }
+  return syncChanges.get(state);
+}
 function statusRender() {
-  const dirty = !equal(state.data, state.base);
+  const dirty = hasSyncChanges();
   const persistence = storageStatus();
   $('#sync-state').textContent = persistence.offline
     ? '本机服务离线 · 只读缓存'
@@ -460,6 +473,7 @@ function restoreSettingsDisclosures() {
   }
 }
 
+let renderedState, renderedOffline;
 function render(preserveDrafts = false) {
   if (!state) return;
   conflictUI.invalidate(state);
@@ -475,7 +489,6 @@ function render(preserveDrafts = false) {
     selected && !live(state.data.opportunities).some((row) => row.id === selected);
   const deletedOrigin = deletedSelection ? detailOrigin : null;
   if (deletedSelection) closeDetail(false);
-  refreshFilteredRows();
   const detailScroll = $('#detail-host')?.scrollTop || 0;
   const active = document.activeElement;
   const focus = active?.matches('input,textarea,select,summary,button')
@@ -510,11 +523,13 @@ function render(preserveDrafts = false) {
   }
   if (view === 'list' && renderedView === 'list' && $('#job-results')) {
     updateListResults();
-  } else
+  } else {
+    if (view === 'list') refreshFilteredRows();
     $('#page-surface').innerHTML =
       view === 'settings'
         ? settingsView({
             state,
+            dirty: hasSyncChanges(),
             ssh: useSsh(),
             sshTarget: localSsh?.target,
             token,
@@ -533,6 +548,7 @@ function render(preserveDrafts = false) {
           : view === 'today'
             ? todayView()
             : jobsView();
+  }
   renderedView = view;
   restoreSettingsDisclosures();
   $('#detail-host').innerHTML = selected ? detail() : '';
@@ -565,6 +581,8 @@ function render(preserveDrafts = false) {
   }
   refreshCompanyMatchHint($('#editor-form'));
   if (settingsScroll !== null) window.scrollTo(0, settingsScroll);
+  renderedState = state;
+  renderedOffline = storageStatus().offline;
 }
 function bindForms() {
   const formOpportunityId = selected;
@@ -1653,7 +1671,7 @@ $('#file-input').addEventListener('change', async (e) => {
   e.target.value = '';
 });
 channel?.addEventListener('message', async () => {
-  state = await readState();
+  state = await readStateForDisplay();
   statusRender();
   refreshCompanyMatchHint($('#editor-form'));
   const active = document.activeElement,
@@ -1686,18 +1704,18 @@ $('#date-label').textContent = new Date().toLocaleDateString('zh-CN', {
   weekday: 'long',
 });
 async function startWorkspace() {
-  state = await readState();
+  state = await readStateForDisplay();
   localSsh = await discoverLocalSsh();
   selected = '';
   render();
   drafts.refreshCount();
   diskBackup.start();
   bossQueue = createBossQueueConsumer({
-    readWorkspace: readState,
+    readWorkspace: readStateForDisplay,
     editWorkspace: editData,
     bindWorkspace: bindBossSource,
     onCommitted: async () => {
-      state = await readState();
+      state = await readStateForDisplay();
       channel?.postMessage('changed');
       render(true);
     },
@@ -1727,9 +1745,13 @@ async function startWorkspace() {
       return;
     refreshingWorkspace = true;
     try {
-      const next = await readState();
-      statusRender();
-      if (!equal(next, state)) {
+      const previous = state;
+      const next = await readStateForDisplay();
+      // A cross-tab notification can update state while a focused field defers its render.
+      if (
+        state === previous &&
+        (next !== renderedState || renderedOffline !== storageStatus().offline)
+      ) {
         state = next;
         render(true);
       }

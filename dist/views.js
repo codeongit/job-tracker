@@ -5,10 +5,14 @@ import { getTodayItems } from './today.js';
 import { getDailyRecords } from './daily.js';
 import { esc, safeUrl, options } from './ui.js';
 import {
-  latestPlatformObservation,
+  latestConversationObservation,
   platformObservationLabel,
 } from './boss/application/integration.js';
-import { sourceApplicationForEvent, effectiveSourceFacts } from './source-ledger.js';
+import {
+  sourceApplicationForEvent,
+  effectiveSourceFacts,
+  indexSourceApplications,
+} from './source-ledger.js';
 
 function readableDate(value) {
   const [year, month, day] = value.split('-').map(Number);
@@ -54,21 +58,59 @@ export function dailyRecordEvents(record, date) {
       .join('')
   );
 }
+function indexViewObservations(data) {
+  const byFact = indexSourceApplications(data);
+  const applicationFor = (event) => sourceApplicationForEvent(data, event, byFact);
+  const facts = effectiveSourceFacts(data, byFact);
+  const recordedByJob = new Map();
+  const sequences = new Map();
+  const conversationJob = (event) =>
+    JSON.stringify([event.accountNamespace, event.externalJobId, event.conversationKey]);
+  for (const event of facts) {
+    if (event.status !== 'recorded') continue;
+    if (!recordedByJob.has(event.opportunityId)) recordedByJob.set(event.opportunityId, []);
+    recordedByJob.get(event.opportunityId).push(event);
+    const key = conversationJob(event);
+    const sequence = Number(event.sourceSequence || 0);
+    if (sequence > (sequences.get(key) ?? -Infinity)) sequences.set(key, sequence);
+  }
+  const reviews = facts.filter((event) => {
+    if (event.status !== 'review') return false;
+    const application = applicationFor(event);
+    return (
+      !application?.reason?.startsWith('attribution_') &&
+      (!application || application.status === 'review') &&
+      !(
+        event.eventType === 'resume_observed' &&
+        (!event.messageId || event.summary === 'resume_card_other')
+      ) &&
+      !(sequences.get(conversationJob(event)) >= Number(event.sourceSequence || 0))
+    );
+  });
+  const boundJobs = new Set(
+    live(data.sourceBindings)
+      .filter((row) => row.kind === 'opportunity')
+      .map((row) => row.opportunityId),
+  );
+  return { byFact, applicationFor, recordedByJob, boundJobs, reviews };
+}
+
 export function createViews(context, pendingTasks) {
+  // A committed workspace read replaces data; mutable import copies never enter this cache.
+  const sourceIndexes = new WeakMap();
+  function observationsFor(data) {
+    if (!sourceIndexes.has(data)) sourceIndexes.set(data, indexViewObservations(data));
+    return sourceIndexes.get(data);
+  }
   function messageStatus(data, opportunity) {
     if (opportunity.readState) return getOpportunityStatus(opportunity).readState;
-    const observation = latestPlatformObservation(data, opportunity.id),
-      conversations = new Set(
-        live(effectiveSourceFacts(data))
-          .filter((event) => event.opportunityId === opportunity.id && event.status === 'recorded')
-          .map((event) => event.conversationKey),
-      ),
-      sourceBound = live(data.sourceBindings).some(
-        (binding) => binding.kind === 'opportunity' && binding.opportunityId === opportunity.id,
-      );
+    const { recordedByJob, boundJobs } = observationsFor(data);
+    const events = recordedByJob.get(opportunity.id) || [];
+    const conversations = new Set(events.map((event) => event.conversationKey));
     if (conversations.size > 1) return '平台观察（多会话）';
+    const observation = latestConversationObservation(events);
     if (observation) return `平台观察：${platformObservationLabel(observation)}`;
-    return sourceBound ? '平台观察：暂无' : '未读';
+    return boundJobs.has(opportunity.id) ? '平台观察：暂无' : '未读';
   }
   function jobRow(o) {
     const { state, selected, jobDate } = context(),
@@ -106,41 +148,39 @@ export function createViews(context, pendingTasks) {
       }).join(''),
       url = safeUrl(o.url),
       expanded = (section) => (detailSections[section] ? ' open' : ''),
-      observations = live(effectiveSourceFacts(state.data))
-        .filter((event) => event.opportunityId === selected && event.status === 'recorded')
-        .sort(
-          (a, b) =>
-            Number(b.sourceSequence || 0) - Number(a.sourceSequence || 0) ||
-            (b.observedAt || '').localeCompare(a.observedAt || ''),
-        ),
-      observationId = (event) => sourceApplicationForEvent(state.data, event)?.id || event.id,
+      { applicationFor, recordedByJob, byFact } = observationsFor(state.data),
+      observations = [...(recordedByJob.get(selected) || [])].sort(
+        (a, b) =>
+          Number(b.sourceSequence || 0) - Number(a.sourceSequence || 0) ||
+          (b.observedAt || '').localeCompare(a.observedAt || ''),
+      ),
+      observationId = (event) => applicationFor(event)?.id || event.id,
       platformGroups = groupBossObservations(
-        observations.map((event) => ({
-          applicationId: observationId(event),
-          reason: sourceApplicationForEvent(state.data, event)?.reason || '',
-          status: sourceApplicationForEvent(state.data, event)?.status || event.status,
-        })),
+        observations.map((event) => {
+          const application = applicationFor(event);
+          return {
+            applicationId: application?.id || event.id,
+            reason: application?.reason || '',
+            status: application?.status || event.status,
+          };
+        }),
         { ...state.data, sourceEvents: observations },
-      ).map((group) => ({
-        ...group,
-        rows: observations.filter((event) => group.applicationIds.includes(observationId(event))),
-      })),
+        byFact,
+      ),
       platformSection = platformGroups.length
         ? `<details class="detail-section" data-detail-section-panel="platform"${expanded('platform')}><summary>平台观察 <span class="muted">${platformGroups.length} 条消息 · ${observations.length} 项观察</span></summary><p class="note-summary">同一消息的普通观察、送达及已读汇总展示，原始事实保留；不覆盖人工消息、简历或招聘阶段。</p><ol class="timeline platform-observations">${platformGroups
             .slice(0, 20)
             .map((group) => {
-              const event = group.rows[0];
-              const summary = group.rows.find(
+              const ids = new Set(group.applicationIds);
+              const rows = observations.filter((event) => ids.has(observationId(event)));
+              const event = rows[0];
+              const summary = rows.find(
                 (row) => row.eventType !== 'resume_observed' && row.summary,
               )?.summary;
               const labels = [
-                ...new Set(
-                  group.rows.map((row) =>
-                    platformObservationLabel(row, sourceApplicationForEvent(state.data, row)),
-                  ),
-                ),
+                ...new Set(rows.map((row) => platformObservationLabel(row, applicationFor(row)))),
               ];
-              return `<li><time>${esc(event.evidenceDate || event.observedAt || '时间未知')} · ${esc(event.contact || '招聘者未标记')} · ${labels.map(esc).join('、')}</time>${summary ? esc(summary) : '<span class="muted">结构化平台观察</span>'}<small>包含 ${group.rows.length} 项观察</small></li>`;
+              return `<li><time>${esc(event.evidenceDate || event.observedAt || '时间未知')} · ${esc(event.contact || '招聘者未标记')} · ${labels.map(esc).join('、')}</time>${summary ? esc(summary) : '<span class="muted">结构化平台观察</span>'}<small>包含 ${rows.length} 项观察</small></li>`;
             })
             .join(
               '',
@@ -177,23 +217,7 @@ export function createViews(context, pendingTasks) {
       ),
       addedToday = unplanned.filter((row) => row.addedToday),
       olderUnplanned = unplanned.filter((row) => !row.addedToday),
-      sourceReviews = live(effectiveSourceFacts(state.data)).filter(
-        (event) =>
-          event.status === 'review' &&
-          !sourceApplicationForEvent(state.data, event)?.reason?.startsWith('attribution_') &&
-          !(event.eventType === 'resume_observed' && !event.messageId) &&
-          (!sourceApplicationForEvent(state.data, event) ||
-            sourceApplicationForEvent(state.data, event).status === 'review') &&
-          !(event.eventType === 'resume_observed' && event.summary === 'resume_card_other') &&
-          !live(effectiveSourceFacts(state.data)).some(
-            (later) =>
-              later.status === 'recorded' &&
-              later.accountNamespace === event.accountNamespace &&
-              later.externalJobId === event.externalJobId &&
-              later.conversationKey === event.conversationKey &&
-              Number(later.sourceSequence || 0) >= Number(event.sourceSequence || 0),
-          ),
-      ),
+      sourceReviews = observationsFor(state.data).reviews,
       organizeCount = undated.length + suggestions.length + unplanned.length + sourceReviews.length;
     const group = (title, rows) =>
       rows.length

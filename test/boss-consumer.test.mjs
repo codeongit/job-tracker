@@ -8,6 +8,7 @@ import { stableHash } from '../scripts/boss/delivery/integration.mjs';
 import { WorkspaceStore } from '../scripts/workspace-store.mjs';
 import { validateBossBatch as validateQueuedBossBatch } from '../scripts/boss/delivery/inbox.mjs';
 import { emptyData, live, markManualFields } from '../dist/model.js';
+import { freezeWorkspaceForDisplay } from '../dist/display-snapshot.js';
 import { bossFactId } from '../dist/source-identity.js';
 import {
   effectiveSourceFacts,
@@ -1280,6 +1281,51 @@ test('本机正式服务拥有消费职责时网页只观察，静态页面不�
   assert.equal(status.pending, 1);
   assert.equal(edits, 0);
   assert.equal(batchReads, 0);
+});
+
+test('空闲轮询继续读取服务进度，同一只读工作区复用应用统计', async () => {
+  let scans = 0,
+    polls = 0;
+  function snapshot(events) {
+    return freezeWorkspaceForDisplay({
+      data: {
+        ...boundData(),
+        get sourceEvents() {
+          scans++;
+          return events;
+        },
+      },
+    }).data;
+  }
+  let data = snapshot([]);
+  const consumer = createBossQueueConsumer({
+    fetcher: async (path) => {
+      if (path === './__local/session')
+        return Response.json({
+          bossIntegrationEnabled: true,
+          localWorkspaceEnabled: true,
+          workspaceId: SOURCE_ID,
+          session: 'f'.repeat(64),
+        });
+      if (path === './__local/boss-runtime?view=progress') polls++;
+      return Response.json({ batches: [], tracking: { attribution: {} } });
+    },
+    storage: { getItem: () => SOURCE_ID, setItem: () => {} },
+    readWorkspace: async () => ({ data }),
+    lockManager: { request: async (_name, _options, callback) => callback({}) },
+    hostname: '127.0.0.1',
+  });
+  assert.equal((await consumer.run()).applicationCounts.waiting, 0);
+  const initialScans = scans;
+  assert.equal((await consumer.run()).applicationCounts.waiting, 0);
+  assert.equal(scans, initialScans);
+  data = snapshot([{ id: 'legacy-without-application' }]);
+  assert.equal((await consumer.run()).applicationCounts.waiting, 1);
+  assert.equal(polls, 3);
+  data = Object.freeze(boundData());
+  assert.equal((await consumer.run()).applicationCounts.waiting, 0);
+  data.sourceEvents.push({ id: 'new-legacy-without-application' });
+  assert.equal((await consumer.run()).applicationCounts.waiting, 1);
 });
 
 test('本机账号旧归属显示需确认，只有明确恢复才迁移到服务工作区', async () => {

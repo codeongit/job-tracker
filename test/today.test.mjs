@@ -358,3 +358,26 @@ test('未设下一步排除建议和现有待办，今日新增按北京时间�
     [true, true, false],
   );
 });
+
+test('今日建议检查沟通历史的次数不随岗位数增加', () => {
+  let inspected = 0;
+  const activities = new Proxy(
+    [activity('confirmed', 'job-0', { type: '发送简历', text: '已核实：简历已发送' })],
+    {
+      get(rows, key) {
+        if (key === '0') inspected++;
+        return Reflect.get(rows, key);
+      },
+    },
+  );
+  const first = opportunity('job-0', { resumeState: '被索要' });
+  const data = dataset({ opportunities: [first], activities });
+  assert.equal(getTodayItems(data, DATE).suggestions.length, 0);
+  const singleJobReads = inspected;
+  data.opportunities.push(
+    ...Array.from({ length: 30 }, (_, i) => opportunity('more-' + i, { resumeState: '被索要' })),
+  );
+  inspected = 0;
+  assert.equal(getTodayItems(data, DATE).suggestions.length, 30);
+  assert.ok(inspected <= singleJobReads);
+});

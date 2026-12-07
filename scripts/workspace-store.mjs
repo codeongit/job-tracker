@@ -77,6 +77,8 @@ const fail = (code, message, status) => {
   throw new WorkspaceStoreError(code, message, status);
 };
 const copy = (value) => structuredClone(value);
+export const workspaceETag = (workspaceId, { revision, hash }) =>
+  `"workspace-v${WORKSPACE_PROTOCOL_VERSION}.${WORKSPACE_STORAGE_VERSION}:${workspaceId}:${revision}:${hash}"`;
 const canonical = (value) =>
   Array.isArray(value)
     ? value.map(canonical)
@@ -671,8 +673,10 @@ export class WorkspaceStore {
       workspace: commit ? migrateWorkspace(commit.workspace) : null,
     };
   }
-  async read() {
+  async read(ifNoneMatch) {
     await this.initialize();
+    if (ifNoneMatch && this.head && workspaceETag(this.workspaceId, this.head) === ifNoneMatch)
+      return null;
     return copy(this.envelope());
   }
   syncTransaction(id, states) {

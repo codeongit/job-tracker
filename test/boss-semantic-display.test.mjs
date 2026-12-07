@@ -319,3 +319,34 @@ test('人工否决发送误判显示固定原因，退出等待并归入人工�
   );
   assert.deepEqual(data.sourceEvents[0].summary, 'SECRET_MESSAGE_BODY');
 });
+
+test('同一工作区的岗位筛选、详情与行动复用来源事实，替换工作区后显示新的回执', () => {
+  let data = observationData();
+  const opportunity = { id: 'job', company: '合成公司', role: '岗位' };
+  data.opportunities = [opportunity];
+  data.sourceEvents = [data.sourceEvents[2]];
+  data.sourceApplications = [data.sourceApplications[2]];
+  Object.assign(data.sourceEvents[0], { opportunityId: 'job', status: 'recorded' });
+  data.sourceApplications[0].opportunityId = 'job';
+  const replacement = structuredClone(data);
+  replacement.sourceEvents[0].receiptStatus = 'read';
+  let inspected = 0;
+  data.sourceEvents = new Proxy(data.sourceEvents, {
+    get(rows, key) {
+      if (key === '0') inspected++;
+      return Reflect.get(rows, key);
+    },
+  });
+  const views = createViews(
+    () => ({ state: { data }, selected: 'job', filteredRows: [{ opportunity }] }),
+    () => [],
+  );
+  assert.match(views.jobResults(), /平台观察：已送达/);
+  const afterFirstList = inspected;
+  assert.match(views.detail(), /1 条消息 · 1 项观察/);
+  views.todayView();
+  assert.match(views.jobResults(), /平台观察：已送达/);
+  assert.equal(inspected, afterFirstList);
+  data = replacement;
+  assert.match(views.jobResults(), /平台观察：对方已读/);
+});

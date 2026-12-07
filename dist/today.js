@@ -23,21 +23,25 @@ function localDate(value) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
-function suggestionMatches(data, opportunity, kind) {
-  const definition = SUGGESTION_DEFINITIONS[kind],
-    pending = live(data.tasks).some(
-      (task) =>
-        task.status === '待办' &&
-        task.opportunityId === opportunity.id &&
-        task.text === definition.taskText,
-    ),
-    confirmed = live(data.activities).some(
-      (activity) =>
-        activity.opportunityId === opportunity.id &&
-        activity.type === definition.activityType &&
-        activity.text === definition.activityText,
-    );
-  if (pending || confirmed) return false;
+function jobsWithVerification(data, definition) {
+  const jobs = new Set();
+  for (const task of data.tasks) {
+    if (!task.deletedAt && task.status === '待办' && task.text === definition.taskText)
+      jobs.add(task.opportunityId);
+  }
+  for (const activity of data.activities) {
+    if (
+      !activity.deletedAt &&
+      activity.type === definition.activityType &&
+      activity.text === definition.activityText
+    )
+      jobs.add(activity.opportunityId);
+  }
+  return jobs;
+}
+
+function suggestionMatches(opportunity, kind, coveredJobs) {
+  if (coveredJobs.has(opportunity.id)) return false;
   return kind === 'resume'
     ? opportunity.resumeState === '被索要'
     : opportunity.rawStatus?.includes('带人经验');
@@ -70,23 +74,24 @@ export function getTodayItems(data, date) {
     tasks = live(data.tasks)
       .filter((task) => task.status === '待办' && parentIds.has(task.opportunityId))
       .sort((a, b) => (a.dueAt || '9999').localeCompare(b.dueAt || '9999')),
+    coveredByKind = Object.entries(SUGGESTION_DEFINITIONS).map(([kind, definition]) => ({
+      kind,
+      coveredJobs: jobsWithVerification(data, definition),
+    })),
     suggestions = active.flatMap((opportunity) =>
-      Object.keys(SUGGESTION_DEFINITIONS)
-        .filter((kind) => suggestionMatches(data, opportunity, kind))
-        .map((kind) => ({
+      coveredByKind
+        .filter(({ kind, coveredJobs }) => suggestionMatches(opportunity, kind, coveredJobs))
+        .map(({ kind }) => ({
           kind,
           opportunityId: opportunity.id,
           opportunity,
           ...SUGGESTION_DEFINITIONS[kind],
         })),
     ),
+    plannedIds = new Set(tasks.map((task) => task.opportunityId)),
     suggestedIds = new Set(suggestions.map((item) => item.opportunityId)),
     unplanned = active
-      .filter(
-        (opportunity) =>
-          !tasks.some((task) => task.opportunityId === opportunity.id) &&
-          !suggestedIds.has(opportunity.id),
-      )
+      .filter((opportunity) => !plannedIds.has(opportunity.id) && !suggestedIds.has(opportunity.id))
       .map((opportunity) => ({
         opportunity,
         addedToday: localDate(opportunity.createdAt) === date,
@@ -114,7 +119,8 @@ export function applyVerificationChoice(data, { opportunityId, kind, choice, id,
   const result = clone(data),
     opportunity = live(result.opportunities).find((item) => item.id === opportunityId);
   if (!opportunity || opportunity.stage === '已结束') throw new Error('这个岗位已结束或不存在。');
-  if (!suggestionMatches(result, opportunity, kind)) return validateData(result);
+  if (!suggestionMatches(opportunity, kind, jobsWithVerification(result, definition)))
+    return validateData(result);
   if (choice === 'pending') {
     result.tasks.push({
       id,

@@ -1,5 +1,6 @@
 import { createBackup } from './workspace.js';
 import { GROUPS } from './model.js';
+import { isDisplaySnapshot } from './display-snapshot.js';
 
 export function createDiskBackup({
   readWorkspace,
@@ -16,8 +17,7 @@ export function createDiskBackup({
     running = false,
     stopped = false,
     again = false,
-    lastContent = '',
-    lastDay = '',
+    lastCheck = null,
     status = {
       available: false,
       error: '',
@@ -69,22 +69,32 @@ export function createDiskBackup({
     const workspace = await readWorkspace(),
       drafts = readDrafts();
     if (!workspace) return;
+    const day = new Date().toDateString(),
+      draftContent = JSON.stringify(drafts),
+      sameDraftsAndDay =
+        !force && day === lastCheck?.day && draftContent === lastCheck.draftContent;
+    // Local display reads reuse a read-only snapshot for an unchanged revision.
+    // Drafts can change in another tab independently of that revision.
+    if (sameDraftsAndDay && isDisplaySnapshot(workspace) && workspace === lastCheck.workspace)
+      return;
     const backup = createBackup(workspace, drafts);
     if (
       GROUPS.every((g) => !backup.workspace.data[g].length && !backup.workspace.base[g].length) &&
       !backup.workspace.pending &&
       !drafts.length
     ) {
+      lastCheck = { workspace, day, draftContent, workspaceContent: null };
       update({ error: '', message: '尚无记录或草稿可备份。已有磁盘备份保留。' });
       return;
     }
-    const content = JSON.stringify({ workspace: backup.workspace, drafts }),
-      day = new Date().toDateString();
-    if (!force && lastContent === content && lastDay === day) return;
+    const workspaceContent = JSON.stringify(backup.workspace);
+    if (sameDraftsAndDay && workspaceContent === lastCheck.workspaceContent) {
+      lastCheck.workspace = workspace;
+      return;
+    }
     const result = await request('./__local/backups', 'PUT', { sourceId: sourceId(), backup });
     if (!result.skipped) {
-      lastContent = content;
-      lastDay = day;
+      lastCheck = { workspace, day, draftContent, workspaceContent };
       update({
         available: true,
         error: '',
@@ -92,7 +102,8 @@ export function createDiskBackup({
         message: `独立备份已保存：${new Date(result.savedAt).toLocaleString('zh-CN')}`,
       });
     } else {
-      update({ available: true, error: '', message: '磁盘备份已有相同内容，未重复写入。' });
+      lastCheck = null;
+      update({ available: true, error: '', message: result.reason || '本次未写入磁盘备份。' });
     }
   }
   async function run(force = false) {
@@ -108,6 +119,7 @@ export function createDiskBackup({
       else await execute();
     } catch (error) {
       session = null;
+      lastCheck = null;
       const message =
         error instanceof TypeError || error.name === 'TimeoutError'
           ? '无法连接本机服务，请启动服务后重试。'

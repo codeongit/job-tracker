@@ -5,6 +5,7 @@ import {
   verifyBossBatch,
 } from './application/integration.js';
 import { clone, equal, live } from '../model.js';
+import { isDisplaySnapshot } from '../display-snapshot.js';
 import { sourceReviewCounts, bossWaitingItems } from '../source-ledger.js';
 import { bossAttributionSummary } from './rules/attribution.js';
 import { bossObservationGroups } from './application/observations.js';
@@ -263,6 +264,7 @@ export function createBossQueueConsumer({
   hostname = location.hostname,
 }) {
   let workspaceSourceId = getBossWorkspaceSourceId(storage);
+  const reviewCountsBySnapshot = new WeakMap();
   let client = null,
     serverManaged = false,
     running = null,
@@ -361,6 +363,10 @@ export function createBossQueueConsumer({
     }
     const index = await client.index(),
       initialState = await readWorkspace();
+    const data = initialState.data;
+    const applicationCounts = reviewCountsBySnapshot.get(data) ?? sourceReviewCounts(data);
+    if (serverManaged && isDisplaySnapshot(data))
+      reviewCountsBySnapshot.set(data, applicationCounts);
     publish({
       ...summarizeIndex(index, initialState.data, workspaceSourceId),
       connected: true,
@@ -370,7 +376,7 @@ export function createBossQueueConsumer({
       refreshError: '',
       lastStatusAt: now(),
       inspectionPending: false,
-      applicationCounts: sourceReviewCounts(initialState.data),
+      applicationCounts,
       waitingItems: serverManaged
         ? index.recovery?.waitingItems || []
         : bossWaitingItems(initialState.data),
