@@ -490,11 +490,11 @@ test('v1数据逐级迁移到v3且未知旧字段、未来格式继续停止写�
 test('工作区data/base/pending及冲突双方、完整备份和草稿原版本一并通过v1迁移', () => {
   const current = initialWorkspace();
   const old = asV1(sourceData());
-  current.data = clone(old);
-  current.base = clone(old);
+  current.data = old;
+  current.base = old;
   current.pending = {
-    data: clone(old),
-    remote: clone(old),
+    data: old,
+    remote: old,
     generation: current.generation,
     conflicts: [
       {
@@ -536,6 +536,14 @@ test('工作区data/base/pending及冲突双方、完整备份和草稿原版本
   const parsed = parseBackup(backup);
   assert.equal(parsed.workspace.data.schemaVersion, 4);
   assert.deepEqual(parsed.drafts[0].original, draft.original);
+
+  const originalNotes = old.opportunities[0].notes;
+  migrated.data.opportunities[0].notes = '已修改';
+  migrated.pending.conflicts[0].local.notes = '已处理';
+  assert.equal(old.opportunities[0].notes, originalNotes);
+  for (const side of [migrated.base, migrated.pending.data, migrated.pending.remote])
+    assert.equal(side.opportunities[0].notes, originalNotes);
+  assert.equal(current.pending.conflicts[0].local.notes, '本机');
 });
 
 test('含来源集合的完整备份往返和快照等价检查不丢字段', () => {

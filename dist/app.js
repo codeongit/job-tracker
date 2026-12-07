@@ -52,6 +52,7 @@ import {
   prepareLocalWorkspaceMigration,
   initializeLocalWorkspace,
   storageStatus,
+  getLocalSshConnection,
   setSyncConfig,
   stageSyncConflict,
   resolveSyncConflict,
@@ -62,7 +63,7 @@ import {
   readStateForReview,
 } from './storage.js';
 import { githubClient, syncWorkspace, validateConfig } from './github.js';
-import { discoverLocalSsh, localSshClient } from './local-ssh.js';
+import { localSshClient } from './local-ssh.js';
 import { bindCommittedTextInput, trackComposition } from './text-input.js';
 import { createBossQueueConsumer, reviewAndIgnoreBossObservations } from './boss/client.js';
 import { createBossDetailReview } from './boss/detail-review.js';
@@ -85,7 +86,6 @@ let state,
   importFile = null,
   parsedImport = null,
   noticeTimer,
-  localSsh = null,
   diagnostic = '',
   draftSource = null,
   bossQueue = null,
@@ -230,7 +230,17 @@ function syncDatePresets(form) {
       button.setAttribute('aria-pressed', String(datePresetValue(button) === value)),
     );
 }
-const useSsh = () => !!localSsh && equal(state?.config, localSsh.target);
+function configuredSsh() {
+  const connection = getLocalSshConnection();
+  return connection && equal(state?.config, connection.target) ? connection : null;
+}
+function syncClient() {
+  const ssh = configuredSsh();
+  if (ssh) return localSshClient(ssh.session);
+  if (storageStatus().local)
+    throw new Error('本机正式工作区只使用服务中已配置且与当前目标一致的 SSH 同步。');
+  return githubClient(state.config, token);
+}
 let deferredRender = false,
   deferredCompanyHint = false;
 const composition = trackComposition(document, () => {
@@ -295,7 +305,7 @@ function statusRender() {
             ? '已同步'
             : '仅本机保存';
   $('#sync-button').disabled = syncing || persistence.offline;
-  $('#sync-button').textContent = syncing ? '同步中…' : useSsh() ? 'SSH 同步' : '立即同步';
+  $('#sync-button').textContent = syncing ? '同步中…' : configuredSsh() ? 'SSH 同步' : '立即同步';
   $('#local-status').textContent =
     `${live(state.data.opportunities).length} 个岗位 · ${persistence.offline ? '仅显示只读缓存' : persistence.local ? '本机服务已保存' : '浏览器已保存'}`;
   $('#last-sync').textContent = state.lastSync
@@ -529,8 +539,8 @@ function render(preserveDrafts = false) {
         ? settingsView({
             state,
             dirty: hasSyncChanges(),
-            ssh: useSsh(),
-            sshTarget: localSsh?.target,
+            ssh: !!configuredSsh(),
+            sshTarget: getLocalSshConnection()?.target,
             token,
             syncing,
             diagnostic,
@@ -1052,10 +1062,7 @@ async function diagnose() {
   const button = document.querySelector('[data-action="diagnose"]');
   if (button) button.disabled = true;
   try {
-    if (storageStatus().local && !useSsh())
-      throw new Error('本机正式工作区只使用服务中已配置且与当前目标一致的 SSH 同步。');
-    const client = useSsh() ? localSshClient(localSsh.session) : githubClient(state.config, token);
-    const result = await client.read();
+    const result = await syncClient().read();
     diagnostic = result.missing
       ? '连接正常，云端数据文件尚未初始化。'
       : '连接正常，云端数据可以读取；未上传任何记录。';
@@ -1227,12 +1234,13 @@ async function synchronize(allowCreate = false) {
     await showConflicts(state.pending);
     return;
   }
-  if (storageStatus().local && !useSsh()) {
+  const ssh = configuredSsh();
+  if (storageStatus().local && !ssh) {
     navigate('settings');
     notify('本机正式工作区需要在服务中配置与当前目标一致的 SSH 同步。');
     return;
   }
-  if (!useSsh() && !token) {
+  if (!ssh && !token) {
     navigate('settings');
     notify('请在此页面配置本次会话的 GitHub 令牌。');
     return;
@@ -1243,7 +1251,7 @@ async function synchronize(allowCreate = false) {
     await saveSnapshot('同步前');
     const run = async () =>
       syncWorkspace({
-        client: useSsh() ? localSshClient(localSsh.session) : githubClient(state.config, token),
+        client: syncClient(),
         readState,
         acknowledgeState: acknowledgeSync,
         allowCreate,
@@ -1342,6 +1350,7 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (b.dataset.action === 'use-ssh-target') {
+      const localSsh = getLocalSshConnection();
       if (!localSsh?.target || storageStatus().offline || state.pending)
         throw new Error('请先恢复本机连接并处理同步冲突，再核对同步目标。');
       if (
@@ -1723,7 +1732,6 @@ $('#date-label').textContent = new Date().toLocaleDateString('zh-CN', {
 });
 async function startWorkspace() {
   state = await readStateForDisplay();
-  localSsh = await discoverLocalSsh();
   selected = '';
   render();
   drafts.refreshCount();

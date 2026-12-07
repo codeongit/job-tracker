@@ -24,6 +24,7 @@ export function createLocalWorkspaceClient({
   const local = ['localhost', '127.0.0.1'].includes(hostname);
   const authorityKey = 'job-tracker-local-authority-v1';
   let session = '',
+    sshConnection = null,
     mode = null,
     chain = Promise.resolve(),
     displayEnvelope = null,
@@ -64,6 +65,7 @@ export function createLocalWorkspaceClient({
   }
 
   async function discover() {
+    sshConnection = null;
     if (!local) {
       mode = 'static';
       return false;
@@ -88,13 +90,15 @@ export function createLocalWorkspaceClient({
       if (authorityStorage?.getItem(authorityKey))
         throw failure('本机服务版本不支持当前工作区，请更新服务。', 'LOCAL_WORKSPACE_REQUIRED');
       mode = 'static';
-      return false;
+    } else {
+      if (!/^[a-f0-9]{64}$/.test(value.session || ''))
+        throw failure('本机工作区会话无效。', 'LOCAL_SESSION_INVALID');
+      session = value.session;
+      mode = 'local';
     }
-    if (!/^[a-f0-9]{64}$/.test(value.session || ''))
-      throw failure('本机工作区会话无效。', 'LOCAL_SESSION_INVALID');
-    session = value.session;
-    mode = 'local';
-    return true;
+    if (value.enabled && value.target && value.session)
+      sshConnection = { session: value.session, target: value.target };
+    return mode === 'local';
   }
 
   async function request(
@@ -199,7 +203,7 @@ export function createLocalWorkspaceClient({
     return envelope;
   }
 
-  async function load(readOnly = false) {
+  async function load(readOnly = false, deferInitialCache) {
     const previous =
       readOnly && displayEnvelope?.etag && authorityMatches(displayEnvelope.workspaceId)
         ? displayEnvelope
@@ -218,7 +222,8 @@ export function createLocalWorkspaceClient({
         '请先将此浏览器的记录迁移到本机工作区；迁移会保留原浏览器记录。',
         'LOCAL_WORKSPACE_IMPORT_REQUIRED',
       );
-    if (!authorityMatches(envelope.workspaceId)) {
+    const alreadyBound = authorityMatches(envelope.workspaceId);
+    if (!alreadyBound) {
       const raw = await readCache();
       let same = false;
       try {
@@ -242,6 +247,11 @@ export function createLocalWorkspaceClient({
     }
     rememberAuthority(envelope.workspaceId);
     markConnected();
+    if (deferInitialCache && alreadyBound && !displayEnvelope) {
+      const display = retainDisplay(envelope);
+      deferInitialCache(cache(display));
+      return display;
+    }
     const cached = await cache(envelope);
     if (readOnly) {
       if (!cached) envelope.etag = '';
@@ -371,10 +381,10 @@ export function createLocalWorkspaceClient({
     return mode === 'local';
   }
 
-  async function readCurrent(forDisplay = false) {
+  async function readCurrent(forDisplay = false, deferInitialCache) {
     try {
       if (!(await active())) return null;
-      return (await load(forDisplay)).workspace;
+      return (await load(forDisplay, deferInitialCache)).workspace;
     } catch (error) {
       const unavailable =
         error instanceof TypeError ||
@@ -402,14 +412,22 @@ export function createLocalWorkspaceClient({
 
   function readForDisplay() {
     if (displayRead && displayTail === chain) return displayRead;
-    const job = chain.then(() => readCurrent(true));
+    let cacheWrite;
+    const job = chain.then(() =>
+      readCurrent(true, (write) => {
+        cacheWrite = write;
+      }),
+    );
     displayRead = job;
-    chain = displayTail = job.then(clear, clear);
+    chain = displayTail = job.then(clear, clear).catch(() => {});
     function clear() {
       if (displayRead === job) {
         displayRead = null;
         displayTail = null;
       }
+      // The first paint can use the validated snapshot. The next read or edit
+      // still observes the completion (or failure) of this offline cache write.
+      return cacheWrite;
     }
     return job;
   }
@@ -562,6 +580,7 @@ export function createLocalWorkspaceClient({
     prepareImport,
     importCurrent,
     mode: () => mode,
+    getSshConnection: () => (offline ? null : sshConnection),
     status: () => ({ local: mode === 'local', offline }),
   };
 }

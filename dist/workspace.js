@@ -89,7 +89,11 @@ const dataMigrations = new Map([
   ],
 ]);
 export function migrateData(input, options) {
-  let data = clone(input);
+  return migrateDetachedData(clone(input), options);
+}
+
+// Workspace and backup readers already detached their records from the input.
+function migrateDetachedData(data, options) {
   let ledgerAdapted = false;
   if (!Number.isInteger(data?.schemaVersion) || data.schemaVersion > DATA_VERSION) {
     throw new Error('数据来自不支持的版本，请更新工作台后再打开；原数据未改动。');
@@ -112,8 +116,8 @@ function validatePending(pending) {
   if (Object.keys(pending).some((k) => !['data', 'remote', 'conflicts', 'generation'].includes(k)))
     throw new Error('冲突备份包含未知字段。');
   const out = clone(pending);
-  out.data = migrateData(out.data, { allowOrphans: true });
-  if (out.remote) out.remote = migrateData(out.remote);
+  out.data = migrateDetachedData(out.data, { allowOrphans: true });
+  if (out.remote) out.remote = migrateDetachedData(out.remote);
   for (const c of out.conflicts) {
     if (
       !c ||
@@ -136,7 +140,7 @@ function validatePending(pending) {
           delete sideData.sourceBindings;
           delete sideData.sourceEvents;
         }
-        c[side] = migrateData(
+        c[side] = migrateDetachedData(
           { ...sideData, schemaVersion: pending.data.schemaVersion, [c.group]: [c[side]] },
           { allowOrphans: true },
         )[c.group][0];
@@ -181,8 +185,8 @@ export function migrateWorkspace(input) {
   if (!Number.isSafeInteger(s.generation) || s.generation < 0 || typeof s.lastSync !== 'string')
     throw new Error('工作区状态无效。');
   s.pending = validatePending(s.pending);
-  s.data = migrateData(s.data, { allowOrphans: !!s.pending });
-  s.base = migrateData(s.base);
+  s.data = migrateDetachedData(s.data, { allowOrphans: !!s.pending });
+  s.base = migrateDetachedData(s.base);
   if (s.pending && s.pending.generation !== s.generation)
     throw new Error('冲突版本与工作区不一致，请先导出原始备份。');
   s.workspaceVersion = WORKSPACE_VERSION;
