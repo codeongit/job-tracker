@@ -122,28 +122,24 @@ export function reconcileBossIgnoreSelection(selected, items) {
   return new Set([...selected].filter((id) => visible.has(id)));
 }
 
-// The displayed cards can include newer workspace observations than the queue
-// inspection. Reconcile against their actual choices and update only the controls.
+// Count the displayed choices without changing the batch a user must review.
+// A background refresh can hide a selection while its authority check is pending.
 export function syncBossIgnoreControls(panel, selected) {
   const button = panel?.querySelector('#boss-ignore-selected');
-  if (!button) {
-    selected.clear();
-    return;
-  }
+  if (!button) return;
   let messages = 0;
-  const visibleSelected = new Set();
+  let observations = 0;
   for (const choice of panel.querySelectorAll('[data-boss-ignore-item]')) {
     const ids = choice.dataset.bossIgnoreItem.split(',');
     const checked = ids.filter((id) => selected.has(id));
     if (checked.length) messages++;
     choice.indeterminate = checked.length > 0 && checked.length < ids.length;
-    for (const id of checked) visibleSelected.add(id);
+    observations += checked.length;
   }
-  for (const id of selected) if (!visibleSelected.has(id)) selected.delete(id);
   const [messageCount, itemCount] = panel.querySelectorAll('[data-boss-selection-summary] strong');
   messageCount.textContent = String(messages);
-  itemCount.textContent = String(selected.size);
-  button.disabled = Boolean(button.dataset.bossIgnoreBlocked) || !selected.size;
+  itemCount.textContent = String(observations);
+  button.disabled = Boolean(button.dataset.bossIgnoreBlocked) || !observations;
 }
 
 function waitingItemDetails(item, data, event) {
@@ -577,7 +573,7 @@ export function bossIntegrationView(
     .flatMap((item) => item.waitingApplicationIds)
     .filter((id) => selected.has(id)).length;
   const ignoreAction = waitingItems.some((item) => item.waitingApplicationIds.length)
-    ? `<div class="boss-ignore-actions"><p data-boss-selection-summary>已选 <strong>${selectedMessages}</strong> 条消息 / <strong>${selectedCount}</strong> 项观察。忽略后原始记录保留，同一事实不再自动应用，新消息继续处理。</p>${blockedReason ? `<p role="status">${blockedReason}</p>${pendingConflict ? '<button class="text-button" data-action="resolve-pending">处理同步冲突</button>' : ''}` : ''}<div class="button-row"><button class="secondary" id="boss-ignore-selected"${ignoreDisabled ? ' data-boss-ignore-blocked="true"' : ''} data-boss-ignore="true" ${ignoreDisabled || !selectedCount ? 'disabled' : ''}>${busy === 'reviewing' ? '正在核对所选观察…' : busy === 'saving' ? '正在保存忽略决定…' : '忽略所选观察'}</button><button class="text-button" data-boss-refresh="true" ${busy ? 'disabled' : ''}>刷新本机状态</button></div></div>`
+    ? `<div class="boss-ignore-actions"><p data-boss-selection-summary>已选 <strong>${selectedMessages}</strong> 条消息 / <strong>${selectedCount}</strong> 项观察。忽略后原始记录保留，同一事实不再自动应用，新消息继续处理。</p>${selected.size > selectedCount ? `<p role="status">原选择中有 ${selected.size - selectedCount} 项已离开当前清单，提交前会重新核对整批观察。</p>` : ''}${blockedReason ? `<p role="status">${blockedReason}</p>${pendingConflict ? '<button class="text-button" data-action="resolve-pending">处理同步冲突</button>' : ''}` : ''}<div class="button-row"><button class="secondary" id="boss-ignore-selected"${ignoreDisabled ? ' data-boss-ignore-blocked="true"' : ''} data-boss-ignore="true" ${ignoreDisabled || !selectedCount ? 'disabled' : ''}>${busy === 'reviewing' ? '正在核对所选观察…' : busy === 'saving' ? '正在保存忽略决定…' : '忽略所选观察'}</button><button class="text-button" data-boss-refresh="true" ${busy ? 'disabled' : ''}>刷新本机状态</button></div></div>`
     : '';
   const historyStats = history
     ? bossStats([

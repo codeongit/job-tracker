@@ -5,7 +5,7 @@ import { initialWorkspace } from '../dist/workspace.js';
 import * as bossClient from '../dist/boss/client.js';
 import { bossApplicationId, bossFactId, bossFactType } from '../dist/source-identity.js';
 import { bossWaitingItems } from '../dist/source-ledger.js';
-import { reconcileBossIgnoreSelection } from '../dist/settings-view.js';
+import { reconcileBossIgnoreSelection, syncBossIgnoreControls } from '../dist/settings-view.js';
 
 const copy = (value) => structuredClone(value);
 const response = (value, status = 200) => ({
@@ -1014,6 +1014,15 @@ test('忽略失效选择整批停止后刷新选择，再次确认仅提交仍�
   assert.deepEqual(
     bossWaitingItems(state.data).map((item) => item.applicationId),
     [waitingId],
+  );
+  const visibleChoices = [{ dataset: { bossIgnoreItem: waitingId } }];
+  const button = { dataset: {} };
+  syncBossIgnoreControls(
+    {
+      querySelector: () => button,
+      querySelectorAll: (selector) => (selector.includes('strong') ? [{}, {}] : visibleChoices),
+    },
+    selected,
   );
   assert.deepEqual([...selected], [invalidId, waitingId]);
   const ignoreSelected = () =>

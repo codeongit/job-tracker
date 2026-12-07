@@ -395,7 +395,7 @@ test('勾选立即更新当前卡片的消息数和观察数，旧清单不清�
   };
   const selected = new Set(['one', 'two', 'hidden']);
   syncBossIgnoreControls(panel, selected);
-  assert.deepEqual([...selected], ['one', 'two']);
+  assert.deepEqual([...selected], ['one', 'two', 'hidden']);
   assert.deepEqual(
     counts.map((el) => el.textContent),
     ['1', '2'],
