@@ -246,9 +246,12 @@ test('并发显示读取共用同一请求，未变版本复用只读工作区�
 
 test('本机会话更新时仍按工作区版本检查显示快照', async () => {
   let session = '1'.repeat(64);
-  const target = { owner: 'synthetic', repo: 'example', branch: 'main', path: 'data.json' };
+  let target = { owner: 'synthetic', repo: 'example', path: 'data.json' };
+  const initial = { ...initialWorkspace(), config: target };
   const tag = '"unchanged"';
   const f = fixture({
+    initial,
+    cached: initial,
     custom(call, { envelope }) {
       if (call.path === './__local/session')
         return response({ localWorkspaceEnabled: true, enabled: true, session, target });
@@ -262,17 +265,20 @@ test('本机会话更新时仍按工作区版本检查显示快照', async () =>
   });
   const first = await f.client.readForDisplay();
   assert.deepEqual(f.client.getSshConnection(), { session, target });
+  assert.deepEqual(first.config, target);
   assert.deepEqual(f.client.status(), { local: true, offline: false });
   assert.equal(f.calls.filter((call) => call.path === './__local/session').length, 1);
   session = '2'.repeat(64);
+  target = { ...target, repo: 'second-example' };
   assert.strictEqual(await f.client.readForDisplay(), first);
   assert.deepEqual(f.client.getSshConnection(), { session, target });
+  assert.notDeepEqual(first.config, target);
   assert.equal(f.calls.filter((call) => call.path === './__local/session').length, 2);
   assert.equal(f.cacheWrites, 1);
 });
 
 test('仅提供 SSH 的旧服务可用于静态工作区，已绑定但失联的工作区保留只读缓存', async () => {
-  const target = { owner: 'synthetic', repo: 'example', branch: 'main', path: 'data.json' };
+  const target = { owner: 'synthetic', repo: 'example', path: 'data.json' };
   const session = 'e'.repeat(64);
   const custom = () => response({ enabled: true, target, session });
   const legacy = fixture({ custom });
