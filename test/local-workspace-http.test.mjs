@@ -325,9 +325,10 @@ test(
       [
         ['./__local/workspace', 403],
         ['./__local/session', 200],
-        ['./__local/workspace', 200],
+        ['./__local/workspace', 304],
       ],
     );
+    assert.equal(writer.cacheWrites, cacheWrites);
     assert.deepEqual(await service.createClient().client.readForReview(), before);
   },
 );

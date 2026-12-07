@@ -322,12 +322,16 @@ function mergeSyncData(base, local, remote, workspaceId) {
 
 // Exactly one service owns the writer lock. CLI and browsers submit commands to that service.
 export class WorkspaceStore {
+  // Only the validated projection of the published commit stays resident.
+  // Its hash still identifies the original, immutable bytes on disk.
+  #currentEnvelope = null;
+
   constructor(
     root,
     {
       instanceId = randomUUID(),
       now = () => new Date().toISOString(),
-      beforeCommit = async () => {},
+      beforeCommit,
       syncHeadDirectory = syncDirectory,
       onProgress = async () => {},
     } = {},
@@ -346,7 +350,6 @@ export class WorkspaceStore {
     this.queue = Promise.resolve();
     this.commandIndex = new Map();
     this.syncTransactions = new Map();
-    this.head = null;
     this.diskHead = null;
     this.workspaceId = '';
     this.owned = false;
@@ -420,7 +423,7 @@ export class WorkspaceStore {
     this.diskHead = copy(head);
     if (head.storageVersion === 1) {
       const audited = await this.scanHistory(head);
-      this.head = audited.latest;
+      this.#currentEnvelope = audited.latest;
       this.commandIndex = audited.index;
       await this.assertDiskHead();
       const originalPath = join(this.root, `migration-head-${workspaceDigest(head)}.json`);
@@ -433,12 +436,12 @@ export class WorkspaceStore {
       await this.cleanupCatalogs();
     } else {
       await this.onProgress({ stage: 'head_validation' });
-      const latest = await this.readCommit(head.file);
+      const { commit: latest, envelope } = await this.readCommit(head.file);
       if (latest.revision !== head.revision || latest.hash !== head.hash)
         fail('WORKSPACE_CORRUPT', '当前工作区与正式指针不一致。', 500);
       await this.onProgress({ stage: 'catalog_validation' });
       this.commandIndex = await this.readCatalog(head, latest);
-      this.head = latest;
+      this.#currentEnvelope = envelope;
       await this.assertDiskHead();
     }
   }
@@ -450,10 +453,10 @@ export class WorkspaceStore {
       expectedHash = head.hash;
     await onProgress({ stage: 'history_validation', completed: 0, total: head.revision });
     while (file) {
-      const commit = await this.readCommit(file);
+      const { commit, envelope } = await this.readCommit(file);
       if (commit.revision !== expectedRevision || commit.hash !== expectedHash)
         fail('WORKSPACE_CORRUPT', '工作区提交链不连续。', 500);
-      if (!latest) latest = commit;
+      if (!latest) latest = envelope;
       if (index.has(commit.command.commandId))
         fail('WORKSPACE_CORRUPT', '工作区命令重复提交。', 500);
       index.set(commit.command.commandId, commandEntry(commit));
@@ -594,7 +597,7 @@ export class WorkspaceStore {
       if (this.closed || !this.owned) fail('WORKSPACE_WRITER_CLOSED', '工作区服务正在停止。', 503);
       try {
         await this.assertDiskHead();
-        if (!this.head) return { revision: 0, commits: 0, commands: 0 };
+        if (!this.#currentEnvelope) return { revision: 0, commits: 0, commands: 0 };
         const audited = await this.scanHistory(this.diskHead, onProgress);
         if (
           !equal(
@@ -605,7 +608,7 @@ export class WorkspaceStore {
           fail('WORKSPACE_CORRUPT', '工作区命令索引与完整历史不一致。', 500);
         await this.assertDiskHead();
         return {
-          revision: this.head.revision,
+          revision: this.#currentEnvelope.revision,
           commits: audited.index.size,
           commands: audited.index.size,
         };
@@ -660,10 +663,10 @@ export class WorkspaceStore {
       )
         fail('WORKSPACE_CORRUPT', '工作区前序提交关联无效。', 500);
     }
-    migrateWorkspace(body.workspace);
-    return commit;
+    return { commit, envelope: this.envelope(commit) };
   }
-  envelope(commit = this.head) {
+  envelope(commit) {
+    if (commit === undefined && this.#currentEnvelope) return copy(this.#currentEnvelope);
     return {
       protocolVersion: 1,
       storageVersion: WORKSPACE_STORAGE_VERSION,
@@ -675,9 +678,13 @@ export class WorkspaceStore {
   }
   async read(ifNoneMatch) {
     await this.initialize();
-    if (ifNoneMatch && this.head && workspaceETag(this.workspaceId, this.head) === ifNoneMatch)
+    if (
+      ifNoneMatch &&
+      this.#currentEnvelope &&
+      workspaceETag(this.workspaceId, this.#currentEnvelope) === ifNoneMatch
+    )
       return null;
-    return copy(this.envelope());
+    return this.envelope();
   }
   syncTransaction(id, states) {
     if (typeof id !== 'string' || !SYNC_TRANSACTION_ID.test(id))
@@ -813,9 +820,12 @@ export class WorkspaceStore {
       if (previousCommand) {
         if (previousCommand.digest !== digest)
           fail('COMMAND_ID_CONFLICT', '相同命令 ID 已用于不同内容。');
-        const committed = await this.indexedCommit(command.commandId, previousCommand);
+        const { commit: committed, envelope } = await this.indexedCommit(
+          command.commandId,
+          previousCommand,
+        );
         return {
-          ...copy(this.envelope(committed)),
+          ...envelope,
           commandId: command.commandId,
           commandResult: copy(committed.command.result ?? null),
           replayed: true,
@@ -1065,7 +1075,7 @@ export class WorkspaceStore {
           object(payload, ['applicationIds']);
           if (current.workspace.pending)
             fail('SYNC_CONFLICT', '请先核对同步冲突，再忽略观察。', 409);
-          workspace = copy(current.workspace);
+          workspace = { ...current.workspace };
           try {
             workspace.data = ignoreBossObservations(workspace.data, {
               ...payload,
@@ -1201,14 +1211,18 @@ export class WorkspaceStore {
         storageVersion: 1,
         workspaceId: this.workspaceId,
         revision: current.revision + 1,
-        previous: this.head ? { file: this.filename(this.head), hash: this.head.hash } : null,
+        previous: this.#currentEnvelope
+          ? { file: this.filename(this.#currentEnvelope), hash: this.#currentEnvelope.hash }
+          : null,
         createdAt: this.now(),
-        command: { commandId: command.commandId, digest, type: command.type, result },
+        command: { commandId: command.commandId, digest, type: command.type, result: copy(result) },
         workspace,
       };
       const commit = { ...body, hash: workspaceDigest(body) },
-        file = this.filename(commit);
-      await this.beforeCommit('before_commit_file', commit);
+        file = this.filename(commit),
+        envelope = this.envelope(commit),
+        hookCommit = this.beforeCommit && copy(commit);
+      await this.beforeCommit?.('before_commit_file', hookCommit);
       await this.writeImmutable(join(this.commits, file), commit);
       await syncDirectory(this.commits);
       const previousRoot = this.diskHead;
@@ -1221,22 +1235,22 @@ export class WorkspaceStore {
         hash: commit.hash,
         file,
       };
-      await this.beforeCommit('before_catalog_file', commit);
+      await this.beforeCommit?.('before_catalog_file', hookCommit);
       const catalog = await this.writeCatalog(candidateIndex, candidateHead);
       const nextRoot = { ...candidateHead, catalog };
-      await this.beforeCommit('before_head', commit);
+      await this.beforeCommit?.('before_head', hookCommit);
       await this.assertDiskHead();
       await this.publishHead(nextRoot);
-      this.head = commit;
+      this.#currentEnvelope = envelope;
       this.diskHead = nextRoot;
       this.commandIndex = candidateIndex;
       if (consumedSyncTransaction) consumedSyncTransaction.state = 'consumed';
-      await this.beforeCommit('after_head', commit);
+      await this.beforeCommit?.('after_head', hookCommit);
       await this.cleanupCatalogs(previousRoot);
       return {
-        ...copy(this.envelope()),
+        ...this.envelope(),
         commandId: command.commandId,
-        commandResult: copy(result),
+        commandResult: copy(commit.command.result),
         replayed: false,
       };
     });
@@ -1249,7 +1263,8 @@ export class WorkspaceStore {
   async indexedCommit(commandId, stored) {
     try {
       await this.assertDiskHead();
-      const commit = await this.readCommit(stored.file);
+      const verified = await this.readCommit(stored.file);
+      const { commit } = verified;
       if (
         commit.revision !== stored.revision ||
         commit.hash !== stored.hash ||
@@ -1257,7 +1272,7 @@ export class WorkspaceStore {
         commit.command.digest !== stored.digest
       )
         fail('WORKSPACE_CORRUPT', '工作区幂等提交校验失败。', 500);
-      return commit;
+      return verified;
     } catch (error) {
       this.closed = true;
       throw error;
@@ -1270,7 +1285,7 @@ export class WorkspaceStore {
       await this.assertDiskHead();
       const stored = this.commandIndex.get(commandId);
       if (!stored) return null;
-      const commit = await this.indexedCommit(commandId, stored);
+      const { commit } = await this.indexedCommit(commandId, stored);
       return {
         revision: commit.revision,
         hash: commit.hash,
@@ -1299,7 +1314,7 @@ export class WorkspaceStore {
         version: 1,
         workspaceId: this.workspaceId,
         observedAt: summary.lastRunAt,
-        revision: this.head?.revision || 0,
+        revision: this.#currentEnvelope?.revision || 0,
         errors,
       });
       await syncDirectory(directory);

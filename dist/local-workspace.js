@@ -199,9 +199,9 @@ export function createLocalWorkspaceClient({
     return envelope;
   }
 
-  async function load(forDisplay = false) {
+  async function load(readOnly = false) {
     const previous =
-      forDisplay && displayEnvelope?.etag && authorityMatches(displayEnvelope.workspaceId)
+      readOnly && displayEnvelope?.etag && authorityMatches(displayEnvelope.workspaceId)
         ? displayEnvelope
         : null;
     let envelope = await request('./__local/workspace', { previous });
@@ -243,7 +243,7 @@ export function createLocalWorkspaceClient({
     rememberAuthority(envelope.workspaceId);
     markConnected();
     const cached = await cache(envelope);
-    if (forDisplay) {
+    if (readOnly) {
       if (!cached) envelope.etag = '';
       return retainDisplay(envelope);
     }
@@ -418,9 +418,9 @@ export function createLocalWorkspaceClient({
     const job = chain.then(async () => {
       if (!(await active()))
         throw failure('核对资料需要连接本机工作区服务。', 'LOCAL_WORKSPACE_REQUIRED');
-      // One authoritative response binds reviewed data to its revision. Offline
-      // cache is useful for browsing, but cannot authorize a new mutation.
-      const envelope = await load();
+      // The service must confirm this revision, including on a conditional GET.
+      // Offline browsing can reuse local data; review never takes that fallback.
+      const envelope = await load(true);
       return {
         state: envelope.workspace,
         revision: envelope.revision,
@@ -435,9 +435,10 @@ export function createLocalWorkspaceClient({
   // A null command is a no-op; response retries stay inside request() so the
   // same command ID, revision and payload are never recomputed after delivery.
   async function runCommand(prepare, expectedRevision) {
+    let committedCacheWrite;
     const execute = async () => {
       if (!(await active())) return null;
-      const current = await load();
+      const current = await load(expectedRevision !== undefined);
       if (expectedRevision !== undefined && current.revision !== expectedRevision)
         throw failure('记录已变化，请刷新后重新核对所选观察。', 'WORKSPACE_REVISION_CONFLICT', 409);
       const command = prepare(current);
@@ -463,11 +464,16 @@ export function createLocalWorkspaceClient({
         );
       }
       if (committed.replayed) committed = await request('./__local/workspace');
-      await cache(committed);
+      if (command.type === 'ignore_boss_observations') {
+        // The service has committed. Deliver the verified snapshot to the UI
+        // while the same serial queue finishes updating its offline copy.
+        freezeWorkspaceForDisplay(committed.workspace);
+        committedCacheWrite = cache(committed);
+      } else await cache(committed);
       return committed.workspace;
     };
     const job = chain.then(execute);
-    chain = job.catch(() => {});
+    chain = job.then(() => committedCacheWrite).catch(() => {});
     return job;
   }
 

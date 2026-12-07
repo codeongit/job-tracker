@@ -18,8 +18,9 @@ let localWorkspace;
 function service() {
   return (localWorkspace ??= createLocalWorkspaceClient({
     readCache: readRawState,
+    // The local client has already validated the full service response.
     writeCache: (workspace, options = {}) =>
-      updateCachedState(() => workspace, { emit: false, ...options }),
+      writeWorkspaceTransaction(() => workspace, { emit: false, ...options }),
     onCacheFailure: () => window.dispatchEvent(new Event('workspace-cache-failed')),
     onOffline: () => window.dispatchEvent(new Event('workspace-offline')),
     onReconnect: () => window.dispatchEvent(new Event('workspace-reconnected')),
@@ -89,7 +90,7 @@ export async function readRawState() {
   });
 }
 
-async function updateCachedState(transform, { reason = '', emit = true } = {}) {
+async function writeWorkspaceTransaction(nextWorkspace, { reason = '', emit = true } = {}) {
   const db = await database();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(['workspace', 'snapshots'], 'readwrite');
@@ -104,7 +105,7 @@ async function updateCachedState(transform, { reason = '', emit = true } = {}) {
           current = migrateWorkspace(raw);
         if (raw && (reason || raw.workspaceVersion !== WORKSPACE_VERSION))
           snapshot(tx, raw, reason || '工作区升级前');
-        next = migrateWorkspace(transform(clone(current)));
+        next = nextWorkspace(current);
         changed = emit && !equal(raw, next);
         store.put(next, 'state');
       } catch (e) {
@@ -121,6 +122,13 @@ async function updateCachedState(transform, { reason = '', emit = true } = {}) {
     };
     tx.onabort = () => reject(failure || new Error('本次修改未保存。'));
   });
+}
+
+function updateCachedState(transform, options) {
+  return writeWorkspaceTransaction(
+    (current) => migrateWorkspace(transform(clone(current))),
+    options,
+  );
 }
 
 export async function updateState(transform, options = {}) {
