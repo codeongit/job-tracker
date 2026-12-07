@@ -2,7 +2,11 @@ import { bossPlatformState, buildBossPlatformStates } from '../../platform-job-s
 export { PLATFORM_JOB_LABELS } from '../../platform-job-state.js';
 import { clone, live, validateData } from '../../model.js';
 import { BOSS_JOB_ID, isCanonicalBossJobUrl, parseBossJobUrl } from '../contracts/job-url.js';
-import { sourceApplicationForEvent, SOURCE_RULE_VERSION } from '../../source-ledger.js';
+import {
+  indexSourceApplications,
+  sourceApplicationForEvent,
+  SOURCE_RULE_VERSION,
+} from '../../source-ledger.js';
 import { bossFactId, hasBossFactIdentity } from '../../source-identity.js';
 
 export const USER_JOB_DETAILS_REASON = 'user_confirmed_job_details';
@@ -411,18 +415,30 @@ function observationReasonPriority(reason) {
   return reason.startsWith('attribution_') ? 2 : reason === 'resume_semantics_missing' ? 1 : 0;
 }
 
-export function groupBossObservations(items, data) {
+export function groupBossObservations(items, data, byFact) {
+  if (!items?.length) return [];
+  byFact ??= indexSourceApplications(data);
   const groups = new Map();
   const platformStates = data ? buildBossPlatformStates(data) : new Map();
-  for (const item of items || []) {
-    const application = data?.sourceApplications?.find(
-      (row) => !row.deletedAt && row.id === item.applicationId,
-    );
-    const event =
-      application &&
-      live(data.sourceEvents || []).find(
-        (row) => sourceApplicationForEvent(data, row)?.id === application.id,
-      );
+  const applications = new Map();
+  for (const row of data?.sourceApplications || []) {
+    if (!row.deletedAt && !applications.has(row.id)) applications.set(row.id, row);
+  }
+  const firstEvent = new Map();
+  const messageEvents = new Map();
+  for (const row of live(data?.sourceEvents || [])) {
+    const application = sourceApplicationForEvent(data, row, byFact);
+    if (!application) continue;
+    if (!firstEvent.has(application.id)) firstEvent.set(application.id, row);
+    if (row.messageId) {
+      const key = JSON.stringify([row.accountNamespace, row.conversationKey, row.messageId]);
+      if (!messageEvents.has(key)) messageEvents.set(key, []);
+      messageEvents.get(key).push({ event: row, application });
+    }
+  }
+  for (const item of items) {
+    const application = applications.get(item.applicationId);
+    const event = firstEvent.get(item.applicationId);
     const key =
       event?.messageId && event.accountNamespace && event.conversationKey
         ? JSON.stringify([event.accountNamespace, event.conversationKey, event.messageId])
@@ -478,15 +494,8 @@ export function groupBossObservations(items, data) {
   // Show completed receipt facts in the same card without selecting them for ignore.
   for (const group of groups.values()) {
     const seen = new Set(group.observations.map((row) => row.applicationId));
-    for (const event of live(data?.sourceEvents || [])) {
-      if (
-        !event.messageId ||
-        JSON.stringify([event.accountNamespace, event.conversationKey, event.messageId]) !==
-          group.groupKey
-      )
-        continue;
-      const application = sourceApplicationForEvent(data, event);
-      if (!application || seen.has(application.id)) continue;
+    for (const { event, application } of messageEvents.get(group.groupKey) || []) {
+      if (seen.has(application.id)) continue;
       seen.add(application.id);
       group.observations.push({
         applicationId: application.id,
@@ -509,9 +518,10 @@ export function groupBossObservations(items, data) {
 }
 
 export function bossObservationGroups(data) {
+  const byFact = indexSourceApplications(data);
   const seen = new Set();
   const items = live(data.sourceEvents || []).flatMap((event) => {
-    const application = sourceApplicationForEvent(data, event);
+    const application = sourceApplicationForEvent(data, event, byFact);
     if (
       !application ||
       seen.has(application.id) ||
@@ -529,5 +539,5 @@ export function bossObservationGroups(data) {
       },
     ];
   });
-  return groupBossObservations(items, data);
+  return groupBossObservations(items, data, byFact);
 }

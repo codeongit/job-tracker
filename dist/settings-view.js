@@ -10,6 +10,7 @@ import {
 } from './boss/application/integration.js';
 import { BOSS_OBSERVATION_REASONS } from './boss/rules/attribution.js';
 import { live, serialize, equal } from './model.js';
+import { isDisplaySnapshot } from './display-snapshot.js';
 import {
   bossFailureGuidance,
   bossProcessingFeedback,
@@ -120,13 +121,7 @@ export function reconcileBossIgnoreSelection(selected, items) {
   return new Set([...selected].filter((id) => visible.has(id)));
 }
 
-function waitingItemDetails(item, data) {
-  const application = data?.sourceApplications?.find(
-    (row) => !row.deletedAt && row.id === item.applicationId,
-  );
-  const event =
-    application &&
-    data.sourceEvents?.find((row) => !row.deletedAt && row.factId === application.factId);
+function waitingItemDetails(item, data, event) {
   if (!event) return item;
   const missing = [];
   if (!event.jobName) missing.push('岗位名称');
@@ -139,8 +134,91 @@ function waitingItemDetails(item, data) {
     observationType: event.eventType === 'resume_observed' ? '简历相关记录' : '普通聊天记录',
     missingFields: missing,
     reviewTarget: bossWaitingReviewTarget(data, item.applicationId),
-    reviewCandidates: bossWaitingReviewCandidates(data, item.applicationId),
   };
+}
+
+const snapshotCaches = new WeakMap();
+
+function settingsSnapshotCache(data) {
+  if (!isDisplaySnapshot(data)) return null;
+  if (!snapshotCaches.has(data)) snapshotCaches.set(data, {});
+  return snapshotCaches.get(data);
+}
+
+function settingsWaitingItems(data, supplied, sourceId) {
+  const cache = settingsSnapshotCache(data),
+    listContent = cache && JSON.stringify(supplied),
+    previous = cache?.observations;
+  if (previous && previous.sourceId === sourceId && previous.listContent === listContent)
+    return previous.items;
+
+  const applications = new Map((data?.sourceApplications || []).map((row) => [row.id, row]));
+  const suppliedItems = supplied.flatMap((item) => {
+    const row = applications.get(item.applicationId);
+    if (!row) return [item];
+    if (row.deletedAt || (row.status && !['waiting', 'review'].includes(row.status))) return [];
+    return [{ ...item, status: row.status || item.status, reason: row.reason || item.reason }];
+  });
+  let groups = data ? bossObservationGroups(data) : [];
+  if (suppliedItems.length) {
+    const suppliedIds = new Set(suppliedItems.map((item) => item.applicationId));
+    const extraItems = groups.flatMap((group) =>
+      group.observations.filter(
+        (item) =>
+          ['waiting', 'review'].includes(item.status) && !suppliedIds.has(item.applicationId),
+      ),
+    );
+    groups = groupBossObservations([...suppliedItems, ...extraItems], data);
+  }
+  const firstEvent = new Map();
+  if (groups.length)
+    for (const event of data?.sourceEvents || [])
+      if (!event.deletedAt && !firstEvent.has(event.factId)) firstEvent.set(event.factId, event);
+  const items = groups.map((group) => {
+    const application = applications.get(group.applicationId);
+    const event = application && !application.deletedAt && firstEvent.get(application.factId);
+    const item = { ...waitingItemDetails(group, data, event), ...group };
+    const hasDetailsToReview = item.observations.some((row) =>
+      ['missing_job_details', 'identity_conflict'].includes(row.reason),
+    );
+    const confirmation = !hasDetailsToReview
+      ? null
+      : data
+        ? bossJobDetailsConfirmation(data, item.applicationIds, sourceId)
+        : { allowed: false, reason: '尚未取得最新本机资料。' };
+    let target = item.reviewTarget;
+    if (!target && confirmation?.allowed) {
+      const opportunity = data.opportunities.find(
+        (row) => row.id === confirmation.target.opportunityId,
+      );
+      target = {
+        ...confirmation.target,
+        resumeState: opportunity?.resumeState || '未知',
+        manualResumeState: !data.sourceBindings.some(
+          (row) =>
+            !row.deletedAt &&
+            row.kind === 'opportunity' &&
+            row.opportunityId === confirmation.target.opportunityId &&
+            row.autoFields?.split(',').includes('resumeState') &&
+            row.lastAutoResumeState === opportunity?.resumeState,
+        ),
+      };
+    }
+    if (event && !target && !item.reviewCandidates)
+      item.reviewCandidates = bossWaitingReviewCandidates(data, item.applicationId);
+    const related = item.status === 'review' ? bossConflictTargets(data, item.applicationIds) : [];
+    return { ...item, confirmation, target, related };
+  });
+  if (cache) cache.observations = { listContent, sourceId, items };
+  return items;
+}
+
+function dataFileKilobytes(data) {
+  const cache = settingsSnapshotCache(data);
+  if (cache?.kilobytes !== undefined) return cache.kilobytes;
+  const kilobytes = (utf8Bytes(serialize(data)) / 1000).toFixed(1);
+  if (cache) cache.kilobytes = kilobytes;
+  return kilobytes;
 }
 
 export function bossIntegrationView(
@@ -319,42 +397,19 @@ export function bossIntegrationView(
         })
       : '',
   ].join('');
-  const rawItems = (status.waitingItems || [])
-    .filter((item) => {
-      const current = data?.sourceApplications?.find((row) => row.id === item.applicationId);
-      return (
-        !current ||
-        (!current.deletedAt && (!current.status || ['waiting', 'review'].includes(current.status)))
-      );
-    })
-    .map((item) => {
-      const current = data?.sourceApplications?.find((row) => row.id === item.applicationId);
-      return current
-        ? { ...item, status: current.status || item.status, reason: current.reason || item.reason }
-        : item;
-    });
-  const extraItems = data
-    ? bossObservationGroups(data)
-        .flatMap((group) => group.observations)
-        .filter(
-          (item) =>
-            ['waiting', 'review'].includes(item.status) &&
-            !rawItems.some((row) => row.applicationId === item.applicationId),
-        )
-    : [];
-  const messageGroups = groupBossObservations([...rawItems, ...extraItems], data);
+  const waitingItems = settingsWaitingItems(data, status.waitingItems || [], status.sourceId);
   const waiting = data
-      ? messageGroups.filter((group) => group.waitingApplicationIds.length).length
+      ? waitingItems.filter((group) => group.waitingApplicationIds.length).length
       : Number(counts.waiting || 0),
     insufficient = data
-      ? messageGroups.filter(
+      ? waitingItems.filter(
           (group) =>
             group.waitingApplicationIds.length &&
             group.observations.some((item) => item.reason.startsWith('attribution_')),
         ).length
       : Number(attribution.insufficient || 0),
     semantic = data
-      ? messageGroups.filter(
+      ? waitingItems.filter(
           (group) =>
             group.waitingApplicationIds.length &&
             group.observations.some(
@@ -366,11 +421,7 @@ export function bossIntegrationView(
     waiting > 0
       ? `<p>等待资料或证据：<strong>${waiting}</strong>${insufficient > 0 ? `，其中 <strong>${insufficient}</strong> 条归属证据不足` : ''}${semantic > 0 ? `，<strong>${semantic}</strong> 条简历状态依据不足` : ''}。</p>`
       : `${insufficient > 0 ? `<p>归属证据不足：<strong>${insufficient}</strong>。</p>` : ''}${semantic > 0 ? `<p>简历状态依据不足：<strong>${semantic}</strong>。</p>` : ''}`;
-  const waitingItems = messageGroups.map((item) => ({
-      ...waitingItemDetails(item, data),
-      ...item,
-    })),
-    ignoreDisabled =
+  const ignoreDisabled =
       !status.serverManaged ||
       status.connectionStale ||
       Boolean(status.error) ||
@@ -441,44 +492,17 @@ export function bossIntegrationView(
             const date = item.observedAt ? new Date(item.observedAt) : null;
             const dateLabel =
               date && !Number.isNaN(date.getTime()) ? date.toLocaleString('zh-CN') : '时间未取得';
-            const confirmation = data
-              ? bossJobDetailsConfirmation(data, item.applicationIds, status.sourceId)
-              : { allowed: false, reason: '尚未取得最新本机资料。' };
-            const target =
-              item.reviewTarget ||
-              (confirmation.allowed
-                ? {
-                    ...confirmation.target,
-                    resumeState:
-                      data?.opportunities?.find(
-                        (row) => row.id === confirmation.target.opportunityId,
-                      )?.resumeState || '未知',
-                    manualResumeState: !data?.sourceBindings?.some(
-                      (row) =>
-                        !row.deletedAt &&
-                        row.kind === 'opportunity' &&
-                        row.opportunityId === confirmation.target.opportunityId &&
-                        row.autoFields?.split(',').includes('resumeState') &&
-                        row.lastAutoResumeState ===
-                          data?.opportunities?.find((job) => job.id === row.opportunityId)
-                            ?.resumeState,
-                    ),
-                  }
-                : null);
+            const { confirmation, target, related } = item;
             const review = target
-              ? `<div class="boss-observation-review"><p>本机候选岗位：<strong>${esc(target.company)} / ${esc(target.role)}</strong></p><p>当前简历：${esc(target.resumeState || data?.opportunities?.find((row) => row.id === target.opportunityId)?.resumeState || '未知')} · ${target.manualResumeState ? '由你设置（人工控制）' : '自动维护'}</p><div class="button-row"><button class="secondary" id="boss-waiting-view-${esc(item.applicationId)}" data-boss-review="${esc(item.applicationId)}" data-boss-review-action="view" ${confirmation.allowed && !item.reviewTarget ? `data-boss-confirm-target="${esc(target.opportunityId)}"` : ''}>查看候选岗位</button><button class="text-button" id="boss-waiting-edit-${esc(item.applicationId)}" data-boss-review="${esc(item.applicationId)}" data-boss-review-action="edit" ${confirmation.allowed && !item.reviewTarget ? `data-boss-confirm-target="${esc(target.opportunityId)}"` : ''}>编辑岗位状态</button></div><small>候选用于核对；编辑岗位不会确认消息归属或自动忽略旧消息。</small></div>`
+              ? `<div class="boss-observation-review"><p>本机候选岗位：<strong>${esc(target.company)} / ${esc(target.role)}</strong></p><p>当前简历：${esc(target.resumeState || data?.opportunities?.find((row) => row.id === target.opportunityId)?.resumeState || '未知')} · ${target.manualResumeState ? '由你设置（人工控制）' : '自动维护'}</p><div class="button-row"><button class="secondary" id="boss-waiting-view-${esc(item.applicationId)}" data-boss-review="${esc(item.applicationId)}" data-boss-review-action="view" ${confirmation?.allowed && !item.reviewTarget ? `data-boss-confirm-target="${esc(target.opportunityId)}"` : ''}>查看候选岗位</button><button class="text-button" id="boss-waiting-edit-${esc(item.applicationId)}" data-boss-review="${esc(item.applicationId)}" data-boss-review-action="edit" ${confirmation?.allowed && !item.reviewTarget ? `data-boss-confirm-target="${esc(target.opportunityId)}"` : ''}>编辑岗位状态</button></div><small>候选用于核对；编辑岗位不会确认消息归属或自动忽略旧消息。</small></div>`
               : `<div class="boss-observation-review"><p>未找到可唯一对应的本机岗位。</p>${item.reviewCandidates?.length ? `<p>核对本机候选岗位：只供查看，同公司不代表同岗位。</p>${item.reviewCandidates.map((candidate) => `<p>${esc(candidate.company)} / ${esc(candidate.role)} · ${candidate.exact ? '岗位 ID 匹配，其他信息仍需核对' : '同公司候选'} <button class="text-button" id="boss-candidate-${esc(item.applicationId)}-${esc(candidate.opportunityId)}" data-boss-review="${esc(item.applicationId)}" data-boss-candidate="${esc(candidate.opportunityId)}">打开岗位详情</button></p>`).join('')}` : '<p>本机没有可精确对应的岗位，请到岗位列表核对或补建资料。</p><button class="secondary" data-view="list">到岗位列表核对</button>'}</div>`;
-            const related =
-              item.status === 'review' ? bossConflictTargets(data, item.applicationIds) : [];
             const relatedView = related.length
               ? `<div class="boss-observation-review"><p>同一消息涉及的本机候选岗位（归属未确认）：</p>${related.map((row) => `<p>${esc(row.company)} / ${esc(row.role)} ${row.deleted ? '· 已删除，保留核对线索' : `<button class="text-button" id="boss-related-${esc(item.applicationId)}-${esc(row.opportunityId)}" data-boss-review="${esc(item.applicationId)}" data-boss-related-job="${esc(row.opportunityId)}">查看相关岗位</button>`}</p>`).join('')}</div>`
               : '';
             const reviewCount = item.observations.filter((row) => row.status === 'review').length;
-            const confirmAction = confirmation.allowed
+            const confirmAction = confirmation?.allowed
               ? `<div class="button-row"><button class="secondary" id="boss-confirm-${esc(item.applicationId)}" data-boss-confirm="${esc(confirmation.applicationIds.join(','))}" ${confirmationDisabled ? 'disabled' : ''}>确认资料对应此岗位</button><small>本次可完成 ${confirmation.observationCount} 项普通资料处理${confirmation.excludedApplicationIds?.length ? `，其他 ${confirmation.excludedApplicationIds.length} 项保留` : ''}。</small></div>`
-              : item.observations.some((row) =>
-                    ['missing_job_details', 'identity_conflict'].includes(row.reason),
-                  )
+              : confirmation
                 ? `<p class="boss-resolution-blocked">暂不能确认资料：${esc(confirmation.reason)}</p>`
                 : '';
             const reason = bossObservationReason(item);
@@ -545,8 +569,8 @@ export function bossIntegrationView(
     { ...status, connectionStale: status.connectionStale || offline },
     feedback,
   );
-  const waitingSummary = messageGroups.length
-    ? `待核对 ${messageGroups.length} 条消息 · ${messageGroups.reduce((sum, group) => sum + group.observations.length, 0)} 项观察`
+  const waitingSummary = waitingItems.length
+    ? `待核对 ${waitingItems.length} 条消息 · ${waitingItems.reduce((sum, group) => sum + group.observations.length, 0)} 项观察`
     : '';
   const systemWaiting =
     Number(detail?.pending || 0) +
@@ -557,7 +581,7 @@ export function bossIntegrationView(
   const detailProcessing = status.serverManaged
     ? bossDetailReviewView(detailReview, { offline, pendingConflict })
     : '';
-  return `<section class="panel" id="boss-collection"><div class="panel-header"><h2 id="boss-card-title" tabindex="-1">BOSS 采集</h2><span class="badge ${needsAttention || status.connectionStale ? 'warn' : 'blue'}">${badge}</span></div><div class="panel-body"><p>${status.connectionStale ? '上次状态：' : ''}${trackingLabel} · ${status.serverManaged ? lastSuccess : status.available && !status.connectionStale ? '本机队列已连接' : '队列状态待确认'}</p><p>${description}</p>${bossImportProgressView(importProgress)}${review > 0 && !messageGroups.some((group) => group.status === 'review') ? `<p class="warning">存在 ${review} 项归属或资料矛盾，需核对相关岗位；这些材料尚未用于更新岗位。</p>` : ''}${result ? `<p class="settings-result" role="status">${esc(result)}</p>` : ''}${alerts}${detailProcessing}${observations ? `<details class="settings-problems" data-settings-details="boss-observations"><summary id="boss-observations-toggle">${waitingSummary ? esc(waitingSummary) : '查看待核对原因'}</summary>${waitingText}${ignoreAction}${observations}</details>` : waitingText ? waitingText : !needsAttention && !status.connectionStale && !importProgress?.running ? '<p class="settings-healthy">暂无需要处理的问题。</p>' : ''}${
+  return `<section class="panel" id="boss-collection"><div class="panel-header"><h2 id="boss-card-title" tabindex="-1">BOSS 采集</h2><span class="badge ${needsAttention || status.connectionStale ? 'warn' : 'blue'}">${badge}</span></div><div class="panel-body"><p>${status.connectionStale ? '上次状态：' : ''}${trackingLabel} · ${status.serverManaged ? lastSuccess : status.available && !status.connectionStale ? '本机队列已连接' : '队列状态待确认'}</p><p>${description}</p>${bossImportProgressView(importProgress)}${review > 0 && !waitingItems.some((group) => group.status === 'review') ? `<p class="warning">存在 ${review} 项归属或资料矛盾，需核对相关岗位；这些材料尚未用于更新岗位。</p>` : ''}${result ? `<p class="settings-result" role="status">${esc(result)}</p>` : ''}${alerts}${detailProcessing}${observations ? `<details class="settings-problems" data-settings-details="boss-observations"><summary id="boss-observations-toggle">${waitingSummary ? esc(waitingSummary) : '查看待核对原因'}</summary>${waitingText}${ignoreAction}${observations}</details>` : waitingText ? waitingText : !needsAttention && !status.connectionStale && !importProgress?.running ? '<p class="settings-healthy">暂无需要处理的问题。</p>' : ''}${
     systemWaiting
       ? `<section class="settings-waiting"><h3>系统等待</h3>${bossStats([
           [detail?.pending, '个岗位待补详情'],
@@ -599,11 +623,11 @@ export function settingsView({
   bossFeedback,
   bossDetailReview,
   persistence = {},
+  dirty = !equal(state.data, state.base),
 }) {
   const c = state.config;
   const local = persistence.local || bossStatus?.serverManaged;
   const diskLocal = ['localhost', '127.0.0.1'].includes(globalThis.location?.hostname);
-  const dirty = !equal(state.data, state.base);
   const syncLabel = persistence.offline
     ? '本机服务离线'
     : syncing
@@ -630,5 +654,5 @@ export function settingsView({
   const backupFailure =
     backupStatus?.error ||
     (backupStatus?.message?.startsWith('独立备份未完成') ? backupStatus.message : '');
-  return `<div class="settings">${bossIntegrationView(bossStatus, { selected: bossIgnoreSelected, pendingConflict: Boolean(state.pending), busy: bossIgnoreBusy, data: state.data, feedback: bossFeedback, detailReview: bossDetailReview, offline: persistence.offline })}<section class="panel" id="github-sync"><div class="panel-header"><h2>GitHub 同步</h2><span class="badge ${state.pending || persistence.offline ? 'warn' : 'blue'}">${syncLabel}</span></div><div class="panel-body"><p>最近成功同步：${esc(lastSync)}</p><p>${ssh ? '本机通过 SSH 手动同步，私钥始终留在本机。' : local ? '本机正式工作区需要使用服务中配置的 SSH 同步。' : '此设备先保存在浏览器，通过本次会话令牌手动同步。'}</p>${conflict}${local && !ssh ? issueCard({ title: '本机 SSH 同步尚未连接', problem: '当前服务未提供与工作区一致的同步目标。', impact: '记录保留在本机，尚不能上传 GitHub。', next: '核对本机服务配置，然后检查连接；不会改用令牌写入本机工作区。' }) : ''}<div class="button-row"><button class="primary" data-action="sync" ${syncing || persistence.offline || (local && !ssh) ? 'disabled' : ''}>${syncing ? '同步中…' : state.pending ? '核对冲突后同步' : '手动同步到 GitHub'}</button><button class="secondary" data-action="diagnose" ${syncing ? 'disabled' : ''}>检查连接</button></div><p id="diagnostic-result" role="status">${esc(diagnostic || '检查只读取连接和云端文件，不上传记录。')}</p><details data-settings-details="sync-config" ${!local && !token ? 'open' : ''}><summary id="sync-other-toggle">连接配置</summary><p>目标：${esc(c.owner)}/${esc(c.repo)} · ${esc(c.path)}</p>${local ? `<p>本机正式工作区使用服务配置的 SSH 目标。手机或公开静态网页可在各自页面使用会话令牌同步。</p>${sshTarget && !ssh ? `<p>本机服务的目标：${esc(sshTarget.owner)}/${esc(sshTarget.repo)} · ${esc(sshTarget.path)}</p><button class="secondary" data-action="use-ssh-target" ${syncing || persistence.offline || state.pending ? 'disabled' : ''}>使用本机 SSH 配置</button>` : ''}` : connectionForm(c, token, syncing)}</details></div></section><section class="panel" id="backup-files"><div class="panel-header"><h2>备份与文件</h2><span class="badge ${backupFailure ? 'warn' : ''}">${backupFailure ? '备份未完成' : diskLocal ? '本机备份' : '下载备份'}</span></div><div class="panel-body">${diskLocal ? `<p id="disk-backup-status" role="status">${esc(backupStatus?.message || '正在检查最近备份…')}</p>${backupFailure ? issueCard({ title: '独立备份尚未完成', problem: '最近一次写入磁盘备份失败。', impact: '正式记录和草稿仍保留，但最新内容尚未取得这份磁盘备份。', next: '检查服务、磁盘和目录问题；修复后重试备份，也可以先下载完整备份。', technical: backupFailure }) : ''}` : '<p>完整备份包含岗位、同步基线、未解决冲突和当前浏览器草稿。</p>'}<div class="button-row"><button class="primary" data-action="export-json">下载完整备份</button>${diskLocal ? '<button class="secondary" data-action="disk-backups">查看磁盘备份</button><button class="text-button" data-action="backup-now">立即备份</button>' : ''}</div><small>${diskLocal ? '磁盘备份仍在这台电脑上；重要备份请下载到独立位置。' : '清理网站数据会删除浏览器记录，请单独保存备份文件。'}</small><details data-settings-details="backup-files"><summary>导入、恢复与其他导出</summary><div class="button-row"><button class="secondary" data-action="choose-file">导入记录或恢复 JSON 备份</button><button class="secondary" data-action="export-md">导出 Markdown</button><button class="secondary" data-action="snapshots">${local ? '查看浏览器旧快照' : '查看浏览器操作快照'}</button></div><p>Markdown 适合阅读；JSON 完整备份用于恢复。恢复前先核对内容，恢复后不会自动上传。</p><p>${local ? '浏览器旧快照保存在此浏览器，不代表本机服务的正式提交历史。清理网站数据会删除这些旧快照。' : '浏览器操作快照保留最近 20 次关键操作前的状态，清理网站数据会删除。'}</p><small>已导入 ${live(state.data.imports).length} 个批次，原文保留在私有数据中。</small></details>${diskLocal ? '<details data-settings-details="backup-how"><summary>自动备份如何工作</summary><p>工作台和服务运行时，保存记录或草稿后自动写入本机私有目录。每个来源保留最近 30 个有备份日期的首份和最新一份。</p><p>关闭页面前最后几秒的草稿可能尚未写入磁盘，下次打开后补备份。服务正式提交历史与浏览器旧快照分别保留。</p></details>' : ''}</div></section><details class="settings-technical" data-settings-details="app-runtime"><summary>应用运行详情</summary><p>版本 v${APP_VERSION} · 数据文件 ${(utf8Bytes(serialize(state.data)) / 1000).toFixed(1)} KB / 5 MB</p></details></div>`;
+  return `<div class="settings">${bossIntegrationView(bossStatus, { selected: bossIgnoreSelected, pendingConflict: Boolean(state.pending), busy: bossIgnoreBusy, data: state.data, feedback: bossFeedback, detailReview: bossDetailReview, offline: persistence.offline })}<section class="panel" id="github-sync"><div class="panel-header"><h2>GitHub 同步</h2><span class="badge ${state.pending || persistence.offline ? 'warn' : 'blue'}">${syncLabel}</span></div><div class="panel-body"><p>最近成功同步：${esc(lastSync)}</p><p>${ssh ? '本机通过 SSH 手动同步，私钥始终留在本机。' : local ? '本机正式工作区需要使用服务中配置的 SSH 同步。' : '此设备先保存在浏览器，通过本次会话令牌手动同步。'}</p>${conflict}${local && !ssh ? issueCard({ title: '本机 SSH 同步尚未连接', problem: '当前服务未提供与工作区一致的同步目标。', impact: '记录保留在本机，尚不能上传 GitHub。', next: '核对本机服务配置，然后检查连接；不会改用令牌写入本机工作区。' }) : ''}<div class="button-row"><button class="primary" data-action="sync" ${syncing || persistence.offline || (local && !ssh) ? 'disabled' : ''}>${syncing ? '同步中…' : state.pending ? '核对冲突后同步' : '手动同步到 GitHub'}</button><button class="secondary" data-action="diagnose" ${syncing ? 'disabled' : ''}>检查连接</button></div><p id="diagnostic-result" role="status">${esc(diagnostic || '检查只读取连接和云端文件，不上传记录。')}</p><details data-settings-details="sync-config" ${!local && !token ? 'open' : ''}><summary id="sync-other-toggle">连接配置</summary><p>目标：${esc(c.owner)}/${esc(c.repo)} · ${esc(c.path)}</p>${local ? `<p>本机正式工作区使用服务配置的 SSH 目标。手机或公开静态网页可在各自页面使用会话令牌同步。</p>${sshTarget && !ssh ? `<p>本机服务的目标：${esc(sshTarget.owner)}/${esc(sshTarget.repo)} · ${esc(sshTarget.path)}</p><button class="secondary" data-action="use-ssh-target" ${syncing || persistence.offline || state.pending ? 'disabled' : ''}>使用本机 SSH 配置</button>` : ''}` : connectionForm(c, token, syncing)}</details></div></section><section class="panel" id="backup-files"><div class="panel-header"><h2>备份与文件</h2><span class="badge ${backupFailure ? 'warn' : ''}">${backupFailure ? '备份未完成' : diskLocal ? '本机备份' : '下载备份'}</span></div><div class="panel-body">${diskLocal ? `<p id="disk-backup-status" role="status">${esc(backupStatus?.message || '正在检查最近备份…')}</p>${backupFailure ? issueCard({ title: '独立备份尚未完成', problem: '最近一次写入磁盘备份失败。', impact: '正式记录和草稿仍保留，但最新内容尚未取得这份磁盘备份。', next: '检查服务、磁盘和目录问题；修复后重试备份，也可以先下载完整备份。', technical: backupFailure }) : ''}` : '<p>完整备份包含岗位、同步基线、未解决冲突和当前浏览器草稿。</p>'}<div class="button-row"><button class="primary" data-action="export-json">下载完整备份</button>${diskLocal ? '<button class="secondary" data-action="disk-backups">查看磁盘备份</button><button class="text-button" data-action="backup-now">立即备份</button>' : ''}</div><small>${diskLocal ? '磁盘备份仍在这台电脑上；重要备份请下载到独立位置。' : '清理网站数据会删除浏览器记录，请单独保存备份文件。'}</small><details data-settings-details="backup-files"><summary>导入、恢复与其他导出</summary><div class="button-row"><button class="secondary" data-action="choose-file">导入记录或恢复 JSON 备份</button><button class="secondary" data-action="export-md">导出 Markdown</button><button class="secondary" data-action="snapshots">${local ? '查看浏览器旧快照' : '查看浏览器操作快照'}</button></div><p>Markdown 适合阅读；JSON 完整备份用于恢复。恢复前先核对内容，恢复后不会自动上传。</p><p>${local ? '浏览器旧快照保存在此浏览器，不代表本机服务的正式提交历史。清理网站数据会删除这些旧快照。' : '浏览器操作快照保留最近 20 次关键操作前的状态，清理网站数据会删除。'}</p><small>已导入 ${live(state.data.imports).length} 个批次，原文保留在私有数据中。</small></details>${diskLocal ? '<details data-settings-details="backup-how"><summary>自动备份如何工作</summary><p>工作台和服务运行时，保存记录或草稿后自动写入本机私有目录。每个来源保留最近 30 个有备份日期的首份和最新一份。</p><p>关闭页面前最后几秒的草稿可能尚未写入磁盘，下次打开后补备份。服务正式提交历史与浏览器旧快照分别保留。</p></details>' : ''}</div></section><details class="settings-technical" data-settings-details="app-runtime"><summary>应用运行详情</summary><p>版本 v${APP_VERSION} · 数据文件 ${dataFileKilobytes(state.data)} KB / 5 MB</p></details></div>`;
 }

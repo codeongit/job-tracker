@@ -22,6 +22,7 @@ function service() {
       updateCachedState(() => workspace, { emit: false, ...options }),
     onCacheFailure: () => window.dispatchEvent(new Event('workspace-cache-failed')),
     onOffline: () => window.dispatchEvent(new Event('workspace-offline')),
+    onReconnect: () => window.dispatchEvent(new Event('workspace-reconnected')),
   }));
 }
 function database() {
@@ -104,7 +105,7 @@ async function updateCachedState(transform, { reason = '', emit = true } = {}) {
         if (raw && (reason || raw.workspaceVersion !== WORKSPACE_VERSION))
           snapshot(tx, raw, reason || '工作区升级前');
         next = migrateWorkspace(transform(clone(current)));
-        changed = !equal(raw, next);
+        changed = emit && !equal(raw, next);
         store.put(next, 'state');
       } catch (e) {
         failure = e;
@@ -112,7 +113,7 @@ async function updateCachedState(transform, { reason = '', emit = true } = {}) {
       }
     };
     tx.oncomplete = () => {
-      if (changed && emit) window.dispatchEvent(new Event('workspace-saved'));
+      if (changed) window.dispatchEvent(new Event('workspace-saved'));
       resolve(next);
     };
     tx.onerror = () => {
@@ -131,6 +132,8 @@ export async function updateState(transform, options = {}) {
   return updateCachedState(transform, options);
 }
 export const readState = async () => (await service().read()) ?? updateCachedState((s) => s);
+export const readStateForDisplay = async () =>
+  (await service().readForDisplay()) ?? updateCachedState((s) => s);
 export const readStateForReview = () => service().readForReview();
 export const prepareLocalWorkspaceMigration = (drafts) => service().prepareImport(drafts);
 export const initializeLocalWorkspace = (prepared, drafts) =>

@@ -10,15 +10,24 @@ import {
 // turn a rule upgrade or a restored backup into a new platform observation.
 export const SOURCE_RULE_VERSION = 'boss-application-v17';
 
-export function sourceApplicationForEvent(data, event) {
+// Scope this index to the data being read. Import and correction paths can mutate their working copy.
+export function indexSourceApplications(data) {
+  const byFact = new Map();
+  for (const row of data?.sourceApplications || []) {
+    if (!row.deletedAt && !byFact.has(row.factId)) byFact.set(row.factId, row);
+  }
+  return byFact;
+}
+
+export function sourceApplicationForEvent(data, event, byFact) {
+  const findFact = (id) =>
+    byFact
+      ? byFact.get(id)
+      : data.sourceApplications?.find((row) => !row.deletedAt && row.factId === id);
   const factId = event.factId || (hasBossFactIdentity(event) ? bossFactId(event) : '');
   return (
-    (factId
-      ? data.sourceApplications?.find((row) => !row.deletedAt && row.factId === factId)
-      : null) ??
-    data.sourceApplications?.find(
-      (row) => !row.deletedAt && row.factId === event.id.replace(/^boss-event-/, 'boss-fact-'),
-    )
+    (factId ? findFact(factId) : undefined) ??
+    findFact(event.id.replace(/^boss-event-/, 'boss-fact-'))
   );
 }
 
@@ -29,11 +38,12 @@ export function isIgnoredObservation(application) {
 }
 
 export function bossWaitingItems(data) {
+  const byFact = indexSourceApplications(data);
   const seen = new Set();
   return (data.sourceEvents || [])
     .filter((event) => !event.deletedAt)
     .flatMap((event) => {
-      const application = sourceApplicationForEvent(data, event);
+      const application = sourceApplicationForEvent(data, event, byFact);
       if (!application || application.status !== 'waiting' || seen.has(application.id)) return [];
       seen.add(application.id);
       return [
@@ -49,11 +59,12 @@ export function bossWaitingItems(data) {
 }
 
 export function sourceReviewCounts(data) {
+  const byFact = indexSourceApplications(data);
   const result = { waiting: 0, review: 0, protected: 0, applied: 0, no_effect: 0 },
     seen = new Set();
   for (const event of data.sourceEvents || []) {
     if (event.deletedAt) continue;
-    const application = sourceApplicationForEvent(data, event);
+    const application = sourceApplicationForEvent(data, event, byFact);
     if (application && !seen.has(application.id)) {
       seen.add(application.id);
       if (isIgnoredObservation(application)) result.ignored = (result.ignored || 0) + 1;
@@ -76,9 +87,9 @@ export function sourceReviewCounts(data) {
   return result;
 }
 
-export function effectiveSourceEvents(data) {
+export function effectiveSourceEvents(data, byFact = indexSourceApplications(data)) {
   return data.sourceEvents.map((event) => {
-    const application = sourceApplicationForEvent(data, event);
+    const application = sourceApplicationForEvent(data, event, byFact);
     if (!application) return event;
     return {
       ...event,
@@ -134,16 +145,16 @@ function prefersEvidence(candidate, current) {
 // Raw evidence remains immutable for audit. Product views use one best row per
 // semantic fact so metadata enrichment and snapshot re-observation do not make
 // the same platform message appear to accumulate repeatedly.
-export function effectiveSourceFacts(data) {
+export function effectiveSourceFacts(data, byFact = indexSourceApplications(data)) {
   const facts = new Map();
-  for (const event of effectiveSourceEvents(data)) {
+  for (const event of effectiveSourceEvents(data, byFact)) {
     if (event.deletedAt) continue;
     if (
       [
         'user_rejected_wrong_conversation',
         'user_rejected_wrong_resume_semantics',
         IGNORED_OBSERVATION_REASON,
-      ].includes(sourceApplicationForEvent(data, event)?.reason)
+      ].includes(sourceApplicationForEvent(data, event, byFact)?.reason)
     )
       continue;
     const key =

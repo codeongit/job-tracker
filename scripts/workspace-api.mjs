@@ -1,5 +1,5 @@
 import { MAX_BACKUP_BYTES } from '../dist/limits.js';
-import { WorkspaceStoreError } from './workspace-store.mjs';
+import { workspaceETag, WorkspaceStoreError } from './workspace-store.mjs';
 
 const PUBLIC_WORKSPACE_COMMANDS = new Set([
   'import_workspace',
@@ -24,8 +24,8 @@ export async function handleWorkspaceApi(
   { workspaceStore, shutdown, instanceId, controlToken },
 ) {
   const path = req.url.split('?')[0];
-  const send = (status, value) => {
-    res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8' });
+  const send = (status, value, headers = {}) => {
+    res.writeHead(status, { 'Content-Type': 'application/json;charset=utf-8', ...headers });
     res.end(JSON.stringify(value));
   };
   if (
@@ -41,7 +41,16 @@ export async function handleWorkspaceApi(
   }
   try {
     if (path === '/__local/workspace' && req.method === 'GET') {
-      send(200, await workspaceStore.read());
+      const condition = req.headers['if-none-match'];
+      const envelope = await workspaceStore.read(condition);
+      if (envelope === null) {
+        res.writeHead(304, { ETag: condition, 'Cache-Control': 'no-store' });
+        res.end();
+      } else {
+        const headers = { 'Cache-Control': 'no-store' };
+        if (envelope.workspace) headers.ETag = workspaceETag(envelope.workspaceId, envelope);
+        send(200, envelope, headers);
+      }
       return true;
     }
     if (

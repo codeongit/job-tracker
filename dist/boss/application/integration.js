@@ -1020,28 +1020,28 @@ export function bossWaitingReviewCandidates(data, applicationId) {
       row.accountNamespace === fact.accountNamespace,
   );
   if (!events.length) return [];
+  const externalIds = new Set(events.map((row) => row.externalJobId).filter(Boolean));
+  const companies = new Set(
+    events.filter((row) => row.company).map((row) => normalize(row.company)),
+  );
+  const otherAccountJobs = new Set(
+    live(data.sourceBindings || [])
+      .filter(
+        (row) =>
+          row.kind === 'opportunity' &&
+          row.platform === 'boss' &&
+          row.accountNamespace !== fact.accountNamespace,
+      )
+      .map((row) => row.opportunityId),
+  );
   return live(data.opportunities || [])
     .flatMap((opportunity) => {
-      if (
-        !isBossPlatform(opportunity.platform || '') ||
-        live(data.sourceBindings || []).some(
-          (row) =>
-            row.kind === 'opportunity' &&
-            row.platform === 'boss' &&
-            row.opportunityId === opportunity.id &&
-            row.accountNamespace !== fact.accountNamespace,
-        )
-      )
+      if (!isBossPlatform(opportunity.platform || '') || otherAccountJobs.has(opportunity.id))
         return [];
-      const exact = events.some(
-        (row) =>
-          row.externalJobId &&
-          (opportunity.externalId === row.externalJobId ||
-            bossJobIdFromUrl(opportunity.url) === row.externalJobId),
-      );
-      const sameCompany = events.some(
-        (row) => row.company && normalize(row.company) === normalize(opportunity.company),
-      );
+      const exact =
+        externalIds.has(opportunity.externalId) ||
+        (externalIds.size > 0 && externalIds.has(bossJobIdFromUrl(opportunity.url)));
+      const sameCompany = companies.size > 0 && companies.has(normalize(opportunity.company));
       return exact || sameCompany
         ? [
             {
@@ -1364,13 +1364,14 @@ export function applyBossBatch(
 }
 
 export function latestPlatformObservation(data, opportunityId) {
-  return live(effectiveSourceFacts(data))
-    .filter(
-      (event) =>
-        event.opportunityId === opportunityId &&
-        event.status === 'recorded' &&
-        event.eventType === 'conversation_observed',
-    )
+  return latestConversationObservation(
+    effectiveSourceFacts(data).filter((event) => event.opportunityId === opportunityId),
+  );
+}
+
+export function latestConversationObservation(events) {
+  return events
+    .filter((event) => event.status === 'recorded' && event.eventType === 'conversation_observed')
     .sort(
       (a, b) =>
         Number(b.sourceSequence || 0) - Number(a.sourceSequence || 0) ||

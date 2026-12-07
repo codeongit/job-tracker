@@ -155,6 +155,27 @@ const editRequests = (reader) =>
     (call) => call.method === 'POST' && JSON.parse(call.body).type === 'edit_data',
   );
 
+test('同一正式版本的条件读取返回无正文，版本改变后重新交付完整工作区', async (t) => {
+  const service = await fixture(t);
+  const writer = await initializeClient(service);
+  const { session } = await (await service.request('/__local/session')).json();
+  const headers = { 'X-Job-Tracker-Session': session, 'X-Job-Tracker-Protocol': '1' };
+  const first = await service.request('/__local/workspace', { headers });
+  const tag = first.headers.get('etag');
+  assert.match(tag, /^".+"$/);
+  await first.json();
+  const condition = { ...headers, 'If-None-Match': tag };
+  const current = await service.request('/__local/workspace', { headers: condition });
+  assert.equal(current.status, 304);
+  assert.equal(current.headers.get('etag'), tag);
+  assert.equal(await current.text(), '');
+  await writer.client.editData(addJob(ADDED_JOB));
+  const changed = await service.request('/__local/workspace', { headers: condition });
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.headers.get('etag'), tag);
+  assert.deepEqual((await changed.json()).workspace.data.opportunities, [MIGRATED_JOB, ADDED_JOB]);
+});
+
 test(
   '真实HTTP客户端显式迁移并保存岗位，服务重启后新客户端读回正式记录',
   { timeout: 30000 },

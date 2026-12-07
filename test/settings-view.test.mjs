@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { freezeWorkspaceForDisplay } from '../dist/display-snapshot.js';
 import {
   bossIntegrationView,
   reconcileBossIgnoreSelection,
@@ -531,6 +532,88 @@ function mixedObservationData() {
   }
   return data;
 }
+
+test('设置页在未变化的正式快照上刷新进度与选择，等待清单或工作区来源变化时更新预览', () => {
+  const state = initialWorkspace();
+  const data = (state.data = mixedObservationData());
+  const account = data.sourceEvents[0].accountNamespace;
+  data.sourceFacts[0].accountNamespace = account;
+  data.sourceBindings.push({
+    kind: 'account',
+    platform: 'boss',
+    accountNamespace: account,
+    workspaceSourceId: 'source-A',
+  });
+  const events = data.sourceEvents;
+  let eventReads = 0;
+  Object.defineProperty(data, 'sourceEvents', {
+    get() {
+      eventReads++;
+      return events;
+    },
+  });
+  freezeWorkspaceForDisplay(state);
+  const waitingItems = [
+    { applicationId: 'server-only', reason: 'missing_job_details', candidateCompany: '旧公司' },
+  ];
+  const options = {
+    state,
+    dirty: false,
+    bossStatus: {
+      available: true,
+      serverManaged: true,
+      revision: 1,
+      sourceId: 'source-A',
+      waitingItems,
+    },
+  };
+  const first = settingsView(options);
+  assert.match(first, /旧公司/);
+  assert.match(first, /观察尚无规范岗位链接/);
+  const firstReads = eventReads;
+  assert.ok(firstReads > 0);
+  const second = settingsView({
+    ...options,
+    bossIgnoreSelected: new Set(['server-only']),
+    bossIgnoreBusy: true,
+    bossStatus: {
+      ...options.bossStatus,
+      waitingItems: structuredClone(waitingItems),
+      tracking: {
+        inbox: { progress: { running: true, phase: 'checking', total: 9, completed: 1 } },
+      },
+    },
+  });
+  assert.equal(eventReads, firstReads);
+  assert.match(second, /已检查 1 \/ 9 个批次/);
+  assert.match(second, /data-boss-ignore-item="server-only" checked disabled/);
+  assert.match(second, /data-boss-ignore="true" disabled/);
+  waitingItems[0].candidateCompany = '新公司';
+  const changed = settingsView(options);
+  assert.match(changed, /新公司/);
+  assert.doesNotMatch(changed, /旧公司/);
+  assert.match(
+    settingsView({ ...options, bossStatus: { ...options.bossStatus, sourceId: 'source-B' } }),
+    /账号尚未唯一绑定当前工作区/,
+  );
+});
+
+test('未冻结记录的原地修改和切换正式快照都会更新设置页', () => {
+  const state = initialWorkspace();
+  const options = { state, dirty: false, bossStatus: { available: true, serverManaged: true } };
+  const bytesLabel = (html) => html.match(/数据文件 ([\d.]+) KB/)?.[1];
+  state.data = mixedObservationData();
+  Object.freeze(state.data);
+  const before = settingsView(options);
+  assert.match(before, /待核对 1 条消息/);
+  for (const row of state.data.sourceApplications) row.status = 'no_effect';
+  state.data.opportunities.push({ id: 'new-job', notes: '合成内容'.repeat(1000) });
+  const after = settingsView(options);
+  assert.doesNotMatch(after, /待核对 1 条消息/);
+  assert.ok(Number(bytesLabel(after)) > Number(bytesLabel(before)));
+  state.data = initialWorkspace().data;
+  assert.ok(Number(bytesLabel(settingsView(options))) < Number(bytesLabel(after)));
+});
 
 test('后台持续处理时仍可核对并忽略已加载的等待项，保留其他禁用条件', () => {
   const data = mixedObservationData();

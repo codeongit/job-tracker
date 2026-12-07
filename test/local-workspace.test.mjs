@@ -27,7 +27,9 @@ function fixture({
   let workspace = copy(initial),
     revision = initial ? 1 : 0,
     cache = copy(cached),
+    cacheWrites = 0,
     offline = 0,
+    reconnected = 0,
     cacheFailures = 0;
   const metadata = new Map(),
     calls = [];
@@ -71,10 +73,12 @@ function fixture({
     },
     readCache: async () => copy(cache),
     writeCache: async (next) => {
+      cacheWrites++;
       if (brokenCache) throw new Error('quota');
       cache = copy(next);
     },
     onOffline: () => offline++,
+    onReconnect: () => reconnected++,
     onCacheFailure: () => cacheFailures++,
   });
   return {
@@ -88,8 +92,14 @@ function fixture({
     get offline() {
       return offline;
     },
+    get reconnected() {
+      return reconnected;
+    },
     get cacheFailures() {
       return cacheFailures;
+    },
+    get cacheWrites() {
+      return cacheWrites;
     },
     replaceCache(next) {
       cache = copy(next);
@@ -107,6 +117,138 @@ function populatedWorkspace() {
   });
   return value;
 }
+
+test('并发显示读取共用同一请求，未变版本复用只读工作区，更新后替换', async () => {
+  let changed = false;
+  let reads = 0;
+  const f = fixture({
+    custom(call, { envelope }) {
+      if (call.path !== './__local/workspace') return;
+      reads++;
+      const snapshot = envelope();
+      if (changed) {
+        snapshot.revision++;
+        snapshot.workspace.lastSync = '2026-12-01T00:00:00.000Z';
+      }
+      const tag = changed ? '"updated"' : '"initial"';
+      const unchanged = call.headers['If-None-Match'] === tag;
+      return {
+        ...response(snapshot, unchanged ? 304 : 200),
+        headers: new Headers({ ETag: tag }),
+        ...(unchanged ? { json: () => assert.fail('304 不能读取正文') } : {}),
+      };
+    },
+  });
+  const [first, same] = await Promise.all([f.client.readForDisplay(), f.client.readForDisplay()]);
+  assert.equal(first, same);
+  assert.equal(reads, 1);
+  assert.throws(() => first.data.opportunities.push({ id: 'invalid' }), TypeError);
+  assert.equal(await f.client.readForDisplay(), first);
+  assert.equal(reads, 2);
+  assert.equal(f.cacheWrites, 1);
+  changed = true;
+  const next = await f.client.readForDisplay();
+  assert.notEqual(next, first);
+  assert.equal(next.lastSync, '2026-12-01T00:00:00.000Z');
+  assert.deepEqual(f.cache, next);
+  assert.equal(f.cacheWrites, 2);
+  assert.deepEqual(await f.client.readForReview(), {
+    state: next,
+    revision: 2,
+    workspaceId: f.envelope().workspaceId,
+  });
+  assert.equal(f.calls.at(-1).headers['If-None-Match'], undefined);
+});
+
+test('本机会话更新时仍按工作区版本检查显示快照', async () => {
+  let session = '1'.repeat(64);
+  const tag = '"unchanged"';
+  const f = fixture({
+    custom(call, { envelope }) {
+      if (call.path === './__local/session')
+        return response({ localWorkspaceEnabled: true, session });
+      if (call.headers['X-Job-Tracker-Session'] !== session) return response({}, 403);
+      const same = call.headers['If-None-Match'] === tag;
+      return {
+        ...response(same ? null : envelope(), same ? 304 : 200),
+        headers: new Headers({ ETag: tag }),
+      };
+    },
+  });
+  const first = await f.client.readForDisplay();
+  session = '2'.repeat(64);
+  assert.strictEqual(await f.client.readForDisplay(), first);
+  assert.equal(f.cacheWrites, 1);
+});
+
+test('写命令前后的两个显示读取分别看到提交前后的正式版本', async () => {
+  const next = populatedWorkspace();
+  const f = fixture({
+    custom(call, { publish }) {
+      if (call.method === 'POST') return response(publish({ workspace: next, revision: 2 }));
+    },
+  });
+  const before = f.client.readForDisplay();
+  const save = f.client.editData(() => next.data);
+  const after = f.client.readForDisplay();
+  assert.equal((await before).data.opportunities.length, 0);
+  await save;
+  assert.deepEqual((await after).data.opportunities, next.data.opportunities);
+});
+
+test('显示读取在缓存写失败和旧服务缺少 ETag 时继续取得完整版本', async () => {
+  for (const brokenCache of [true, false]) {
+    const value = fixture({
+      brokenCache,
+      custom(call, { envelope }) {
+        if (call.path !== './__local/workspace') return;
+        assert.equal(call.headers['If-None-Match'], undefined);
+        const result = response(envelope());
+        if (brokenCache) result.headers = new Headers({ ETag: '"v1"' });
+        return result;
+      },
+    });
+    const first = await value.client.readForDisplay();
+    const second = await value.client.readForDisplay();
+    assert.equal(first, second);
+    assert.equal(value.cacheWrites, 2);
+    assert.equal(value.cacheFailures, brokenCache ? 2 : 0);
+  }
+});
+
+test('显示读取离线回退并标记状态，恢复连接后只复用当前权威身份', async () => {
+  let unavailable = false;
+  const f = fixture({
+    custom(call, { envelope }) {
+      if (call.path !== './__local/workspace') return;
+      if (unavailable) throw new TypeError('network unavailable');
+      const same = call.headers['If-None-Match'] === '"v1"';
+      return { ...response(envelope(), same ? 304 : 200), headers: new Headers({ ETag: '"v1"' }) };
+    },
+  });
+  const first = await f.client.readForDisplay();
+  unavailable = true;
+  assert.equal(await f.client.readForDisplay(), first);
+  assert.equal(f.client.status().offline, true);
+  assert.equal(f.offline, 1);
+  unavailable = false;
+  assert.equal(await f.client.readForDisplay(), first);
+  assert.equal(f.client.status().offline, false);
+  assert.equal(f.reconnected, 1, '304 恢复后须通知页头重新启用同步');
+  assert.equal(await f.client.readForDisplay(), first);
+  assert.equal(f.reconnected, 1);
+  unavailable = true;
+  f.replaceCache(populatedWorkspace());
+  const otherCachedState = await f.client.readForDisplay();
+  assert.notEqual(otherCachedState, first);
+  assert.equal(await f.client.readForDisplay(), otherCachedState);
+  unavailable = false;
+  assert.deepEqual(await f.client.readForDisplay(), first);
+  assert.equal(f.calls.at(-1).headers['If-None-Match'], undefined);
+  f.metadata.set('job-tracker-local-authority-v1', JSON.stringify({ workspaceId: 'other' }));
+  await assert.rejects(f.client.readForDisplay(), { code: 'LOCAL_WORKSPACE_AUTHORITY_MISMATCH' });
+  assert.equal(f.calls.at(-1).headers['If-None-Match'], undefined);
+});
 
 test('客户端接受存储版本2，读写继续使用协议1并缓存正式结果', async () => {
   const committed = initialWorkspace();

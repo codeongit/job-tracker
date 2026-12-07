@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createDiskBackup } from '../dist/disk-backup.js';
+import { freezeWorkspaceForDisplay } from '../dist/display-snapshot.js';
 import { initialWorkspace } from '../dist/workspace.js';
 
 const stamp = '2026-09-11T08:00:00.000Z';
@@ -333,7 +334,7 @@ test('poll和focus检查新草稿；stop清理轮询、待执行计时器及事�
     createDiskBackup({
       readWorkspace: async () => {
         reads++;
-        return copy(state);
+        return state;
       },
       readDrafts: () => copy(rows),
       fetcher: api.fetcher,
@@ -366,6 +367,149 @@ test('poll和focus检查新草稿；stop清理轮询、待执行计时器及事�
   await settle();
   assert.equal(reads, stoppedReads);
   assert.equal(api.puts().length, 3);
+});
+
+test('普通工作区引用不变时再次聚焦仍备份原地修改的岗位', async (t) => {
+  const env = browserEnvironment(t);
+  const state = workspace(),
+    api = service();
+  const client = env.track(
+    createDiskBackup({
+      readWorkspace: async () => state,
+      readDrafts: () => [],
+      fetcher: api.fetcher,
+    }),
+  );
+  client.start();
+  await settle();
+  state.data.opportunities[0].notes = '修改后的合成备注';
+  env.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(api.puts().length, 2);
+  assert.equal(api.puts()[1].body.backup.workspace.data.opportunities[0].notes, '修改后的合成备注');
+});
+
+test('同一已备份的工作区快照再次聚焦时不再遍历岗位，跨日和手动仍确认完整备份', async (t) => {
+  const env = browserEnvironment(t);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(stamp) });
+  const state = workspace();
+  const api = service();
+  const notes = state.data.opportunities[0].notes;
+  let noteReads = 0;
+  Object.defineProperty(state.data.opportunities[0], 'notes', {
+    enumerable: true,
+    get() {
+      noteReads++;
+      return notes;
+    },
+  });
+  freezeWorkspaceForDisplay(state);
+  const client = env.track(
+    createDiskBackup({
+      readWorkspace: async () => state,
+      readDrafts: () => [],
+      fetcher: api.fetcher,
+    }),
+  );
+  client.start();
+  await settle();
+  assert.equal(api.puts().length, 1);
+  assert.ok(noteReads > 0);
+  const readsAfterBackup = noteReads;
+  env.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(noteReads, readsAfterBackup);
+  assert.equal(api.puts().length, 1);
+  t.mock.timers.setTime(new Date('2026-09-12T08:00:00.000Z').getTime());
+  env.window.dispatchEvent(new Event('focus'));
+  await settle();
+  await client.run();
+  assert.equal(api.puts().length, 3);
+  assert.ok(
+    api.puts().every((put) => put.body.backup.workspace.data.opportunities[0].notes === notes),
+  );
+});
+
+test('读取失败和服务端跳过写入后，再聚焦仍能重试并确认备份', async (t) => {
+  const env = browserEnvironment(t);
+  const state = workspace();
+  let unavailable = false;
+  const api = service((call) => {
+    if (call.method === 'PUT' && api.puts().length === 2)
+      return response({ skipped: true, reason: '尚无记录或草稿可备份。' });
+  });
+  const client = env.track(
+    createDiskBackup({
+      readWorkspace: async () => {
+        if (unavailable) throw new TypeError('offline');
+        return state;
+      },
+      readDrafts: () => [],
+      fetcher: api.fetcher,
+    }),
+  );
+  client.start();
+  await settle();
+  unavailable = true;
+  await client.run();
+  assert.ok(client.status().error);
+  unavailable = false;
+  env.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(api.puts().length, 2);
+  assert.match(client.status().message, /尚无记录或草稿可备份/);
+  env.window.dispatchEvent(new Event('focus'));
+  await settle();
+  assert.equal(api.puts().length, 3);
+  assert.match(client.status().message, /独立备份已保存/);
+});
+
+test('自动备份进行中点击立即备份会等待强制写入，期间的新草稿仍获后续备份', async (t) => {
+  const env = browserEnvironment(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const state = workspace();
+  const drafts = [];
+  const automaticWrite = Promise.withResolvers();
+  const manualWrite = Promise.withResolvers();
+  const api = service(async (call) => {
+    if (call.method !== 'PUT') return;
+    const count = api.puts().length;
+    if (count === 1) await automaticWrite.promise;
+    if (count === 2) await manualWrite.promise;
+  });
+  const client = env.track(
+    createDiskBackup({
+      readWorkspace: async () => copy(state),
+      readDrafts: () => copy(drafts),
+      fetcher: api.fetcher,
+      delay: 10,
+    }),
+  );
+  client.start();
+  await settle();
+  assert.equal(api.puts().length, 1);
+  let finished = false;
+  const clicked = Promise.all([client.run(), client.run()]).then(() => {
+    finished = true;
+  });
+  await settle();
+  assert.equal(finished, false);
+  assert.equal(api.puts().length, 1);
+  automaticWrite.resolve();
+  await settle();
+  assert.equal(api.puts().length, 2, '内容未变也应执行已请求的手动备份');
+  assert.equal(finished, false, '手动调用须等到服务回执');
+  drafts.push(draft());
+  env.window.dispatchEvent(new Event('drafts-saved'));
+  t.mock.timers.tick(10);
+  await settle();
+  assert.equal(api.puts().length, 2);
+  manualWrite.resolve();
+  await clicked;
+  t.mock.timers.tick(10);
+  await settle();
+  assert.equal(api.puts().length, 3);
+  assert.deepEqual(api.puts()[2].body.backup.drafts, drafts);
 });
 
 test('stop发生在进行中的备份结束前，也不再调度积压的自动备份', async (t) => {

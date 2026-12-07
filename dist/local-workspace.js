@@ -1,6 +1,7 @@
 import { createBackup, migrateWorkspace } from './workspace.js';
 import { SOURCE_AUTO_FIELDS, equal, validateData } from './model.js';
 import { sha256Hex } from './source-identity.js';
+import { freezeWorkspaceForDisplay } from './display-snapshot.js';
 
 const PROTOCOL_VERSION = 1;
 const BUSINESS_GROUPS = ['opportunities', 'activities', 'tasks', 'imports'];
@@ -18,14 +19,25 @@ export function createLocalWorkspaceClient({
   makeId = () => crypto.randomUUID(),
   onCacheFailure = () => {},
   onOffline = () => {},
+  onReconnect = () => {},
 } = {}) {
   const local = ['localhost', '127.0.0.1'].includes(hostname);
   const authorityKey = 'job-tracker-local-authority-v1';
   let session = '',
     mode = null,
     chain = Promise.resolve(),
+    displayEnvelope = null,
+    displayRead = null,
+    displayTail = null,
     offline = false;
   const preparedImports = new WeakMap();
+
+  function markConnected() {
+    if (offline) {
+      offline = false;
+      onReconnect();
+    }
+  }
 
   function authority() {
     const raw = authorityStorage?.getItem(authorityKey);
@@ -85,7 +97,10 @@ export function createLocalWorkspaceClient({
     return true;
   }
 
-  async function request(path, { method = 'GET', body, refresh = true, replay = true } = {}) {
+  async function request(
+    path,
+    { method = 'GET', body, refresh = true, replay = true, previous } = {},
+  ) {
     if (!session) await discover();
     let response;
     try {
@@ -96,6 +111,7 @@ export function createLocalWorkspaceClient({
           'Content-Type': 'application/json',
           'X-Job-Tracker-Session': session,
           'X-Job-Tracker-Protocol': String(PROTOCOL_VERSION),
+          ...(previous ? { 'If-None-Match': previous.etag } : {}),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(20000),
@@ -111,7 +127,19 @@ export function createLocalWorkspaceClient({
     if (response.status === 403 && refresh) {
       session = '';
       await discover();
-      return request(path, { method, body, refresh: false, replay });
+      return request(path, {
+        method,
+        body,
+        refresh: false,
+        replay,
+        previous: previous && authorityMatches(previous.workspaceId) ? previous : null,
+      });
+    }
+    const etag = response.headers?.get('etag');
+    if (response.status === 304) {
+      if (!previous || previous.etag !== etag)
+        throw failure('本机工作区版本确认无效，请重新读取。', 'LOCAL_WORKSPACE_PROTOCOL');
+      return previous;
     }
     let value;
     try {
@@ -138,6 +166,7 @@ export function createLocalWorkspaceClient({
       throw failure('本机工作区协议版本或结构不兼容，请更新服务。', 'LOCAL_WORKSPACE_PROTOCOL');
     return {
       ...value,
+      etag: /^"[^"]+"$/.test(etag) ? etag : '',
       workspace: value.workspace === null ? null : migrateWorkspace(value.workspace),
     };
   }
@@ -146,13 +175,44 @@ export function createLocalWorkspaceClient({
     if (!envelope.workspace) return;
     try {
       await writeCache(envelope.workspace, { reason, emit: false });
+      return true;
     } catch {
+      if (displayEnvelope) displayEnvelope.etag = '';
       onCacheFailure();
+      return false;
     }
   }
 
-  async function load() {
-    const envelope = await request('./__local/workspace');
+  function retainDisplay(envelope, fromCache = false) {
+    if (
+      !envelope.etag &&
+      envelope.workspaceId &&
+      displayEnvelope?.workspaceId === envelope.workspaceId &&
+      equal(envelope.workspace, displayEnvelope.workspace)
+    ) {
+      // A verified offline cache can confirm the displayed content, but cannot
+      // issue a new validator or authorize a write.
+      if (fromCache) return displayEnvelope;
+      envelope.workspace = displayEnvelope.workspace;
+    } else freezeWorkspaceForDisplay(envelope.workspace);
+    displayEnvelope = envelope;
+    return envelope;
+  }
+
+  async function load(forDisplay = false) {
+    const previous =
+      forDisplay && displayEnvelope?.etag && authorityMatches(displayEnvelope.workspaceId)
+        ? displayEnvelope
+        : null;
+    let envelope = await request('./__local/workspace', { previous });
+    if (previous && envelope === previous) {
+      if (authorityMatches(previous.workspaceId)) {
+        markConnected();
+        return previous;
+      }
+      // The browser may have switched authorities while this request was in flight.
+      envelope = await request('./__local/workspace');
+    }
     if (envelope.workspace === null)
       throw failure(
         '请先将此浏览器的记录迁移到本机工作区；迁移会保留原浏览器记录。',
@@ -181,8 +241,12 @@ export function createLocalWorkspaceClient({
         );
     }
     rememberAuthority(envelope.workspaceId);
-    offline = false;
-    await cache(envelope);
+    markConnected();
+    const cached = await cache(envelope);
+    if (forDisplay) {
+      if (!cached) envelope.etag = '';
+      return retainDisplay(envelope);
+    }
     return envelope;
   }
 
@@ -297,7 +361,7 @@ export function createLocalWorkspaceClient({
     if (envelope.replayed) envelope = await request('./__local/workspace');
     if (needsPreflight) preparedImports.delete(prepared);
     rememberAuthority(envelope.workspaceId);
-    offline = false;
+    markConnected();
     await cache(envelope, needsPreflight ? '切换本机正式工作区前' : '');
     return envelope.workspace;
   }
@@ -307,10 +371,10 @@ export function createLocalWorkspaceClient({
     return mode === 'local';
   }
 
-  async function readCurrent() {
+  async function readCurrent(forDisplay = false) {
     try {
       if (!(await active())) return null;
-      return (await load()).workspace;
+      return (await load(forDisplay)).workspace;
     } catch (error) {
       const unavailable =
         error instanceof TypeError ||
@@ -322,20 +386,38 @@ export function createLocalWorkspaceClient({
       mode = 'local';
       offline = true;
       onOffline();
-      return migrateWorkspace(cached);
+      const workspace = migrateWorkspace(cached);
+      return forDisplay
+        ? retainDisplay({ workspace, workspaceId: authority()?.workspaceId, etag: '' }, true)
+            .workspace
+        : workspace;
     }
   }
 
   function read() {
-    const job = chain.then(readCurrent);
+    const job = chain.then(() => readCurrent());
     chain = job.catch(() => {});
     return job;
   }
 
+  function readForDisplay() {
+    if (displayRead && displayTail === chain) return displayRead;
+    const job = chain.then(() => readCurrent(true));
+    displayRead = job;
+    chain = displayTail = job.then(clear, clear);
+    function clear() {
+      if (displayRead === job) {
+        displayRead = null;
+        displayTail = null;
+      }
+    }
+    return job;
+  }
+
   async function readForReview() {
-    if (!(await active()))
-      throw failure('核对资料需要连接本机工作区服务。', 'LOCAL_WORKSPACE_REQUIRED');
     const job = chain.then(async () => {
+      if (!(await active()))
+        throw failure('核对资料需要连接本机工作区服务。', 'LOCAL_WORKSPACE_REQUIRED');
       // One authoritative response binds reviewed data to its revision. Offline
       // cache is useful for browsing, but cannot authorize a new mutation.
       const envelope = await load();
@@ -353,8 +435,8 @@ export function createLocalWorkspaceClient({
   // A null command is a no-op; response retries stay inside request() so the
   // same command ID, revision and payload are never recomputed after delivery.
   async function runCommand(prepare, expectedRevision) {
-    if (!(await active())) return null;
     const execute = async () => {
+      if (!(await active())) return null;
       const current = await load();
       if (expectedRevision !== undefined && current.revision !== expectedRevision)
         throw failure('记录已变化，请刷新后重新核对所选观察。', 'WORKSPACE_REVISION_CONFLICT', 409);
@@ -453,6 +535,7 @@ export function createLocalWorkspaceClient({
 
   return {
     read,
+    readForDisplay,
     readForReview,
     update,
     editData,
