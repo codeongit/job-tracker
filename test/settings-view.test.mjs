@@ -4,6 +4,7 @@ import { freezeWorkspaceForDisplay } from '../dist/display-snapshot.js';
 import {
   bossIntegrationView,
   reconcileBossIgnoreSelection,
+  syncBossIgnoreControls,
   settingsView,
   bossDetailsConfirmationView,
 } from '../dist/settings-view.js';
@@ -347,6 +348,20 @@ test('等待原因可逐条多选忽略，默认不选，候选明确，忽略�
   );
 });
 
+test('忽略时在原按钮显示核对或保存进度，两阶段均防止重复提交', () => {
+  const status = {
+    available: true,
+    serverManaged: true,
+    waitingItems: [{ applicationId: 'a', reason: 'missing_job_details' }],
+  };
+  const selected = new Set(['a']);
+  const reading = bossIntegrationView(status, { selected, busy: 'reviewing' });
+  assert.match(reading, /data-boss-ignore="true" disabled>正在核对所选观察/);
+  assert.doesNotMatch(reading, /正在保存/);
+  const saving = bossIntegrationView(status, { selected, busy: 'saving' });
+  assert.match(saving, /data-boss-ignore="true" disabled>正在保存忽略决定/);
+});
+
 test('状态暂未更新时仍可勾选旧等待项，提交明确解释阻止原因', () => {
   const html = bossIntegrationView({
     available: true,
@@ -368,6 +383,44 @@ test('状态暂未更新时仍可勾选旧等待项，提交明确解释阻止�
   assert.doesNotMatch(checkbox, /disabled/);
   assert.match(html, /状态尚未更新.*可以先勾选/);
   assert.match(html, /data-boss-ignore="true" disabled/);
+});
+
+test('勾选立即更新当前卡片的消息数和观察数，旧清单不清空仍显示的选择', () => {
+  const choices = ['one,two', 'three'].map((ids) => ({ dataset: { bossIgnoreItem: ids } }));
+  const counts = [{}, {}];
+  const button = { dataset: {}, disabled: true };
+  const panel = {
+    querySelector: () => button,
+    querySelectorAll: (selector) => (selector.includes('strong') ? counts : choices),
+  };
+  const selected = new Set(['one', 'two', 'hidden']);
+  syncBossIgnoreControls(panel, selected);
+  assert.deepEqual([...selected], ['one', 'two']);
+  assert.deepEqual(
+    counts.map((el) => el.textContent),
+    ['1', '2'],
+  );
+  assert.equal(button.disabled, false);
+  selected.delete('two');
+  syncBossIgnoreControls(panel, selected);
+  assert.equal(choices[0].indeterminate, true);
+  selected.add('two');
+  selected.add('three');
+  button.dataset.bossIgnoreBlocked = 'true';
+  syncBossIgnoreControls(panel, selected);
+  assert.deepEqual(
+    counts.map((el) => el.textContent),
+    ['2', '3'],
+  );
+  assert.equal(button.disabled, true);
+  selected.clear();
+  delete button.dataset.bossIgnoreBlocked;
+  syncBossIgnoreControls(panel, selected);
+  assert.deepEqual(
+    counts.map((el) => el.textContent),
+    ['0', '0'],
+  );
+  assert.equal(button.disabled, true);
 });
 
 test('刷新保留仍等待的选择，仅移除已离开清单的观察', () => {
@@ -715,6 +768,59 @@ test('处理反馈按当前应用报告剩余问题，不因到达重评时间�
   assert.match(bossProcessingFeedback(data, {}, feedback, 31000), /所选观察已处理/);
   data.sourceApplications.pop();
   assert.match(bossProcessingFeedback(data, {}, feedback, 31000), /记录已变化/);
+});
+
+test('忽略后按仍待处理的观察更新标题，同条消息的矛盾和历史观察继续可见', () => {
+  const data = mixedObservationData();
+  const status = {
+    available: true,
+    serverManaged: true,
+    revision: 1,
+    waitingItems: data.sourceApplications.map(({ id, status, reason }) => ({
+      applicationId: id,
+      status,
+      reason,
+    })),
+  };
+  assert.match(bossIntegrationView(status, { data }), /待核对 1 条消息 · 2 项观察/);
+  const [waiting, conflict] = data.sourceApplications;
+  waiting.status = 'protected';
+  waiting.reason = 'user_ignored_unresolved_observation';
+  const after = bossIntegrationView(status, { data });
+  assert.match(after, /待核对 1 条消息 · 1 项观察/);
+  assert.match(after, /技术详情 · 2 项观察/);
+  assert.match(after, /已忽略/);
+  assert.match(after, /仍需核对 1 项矛盾观察/);
+  assert.doesNotMatch(after, /data-boss-ignore-item/);
+  conflict.status = 'no_effect';
+  assert.doesNotMatch(bossIntegrationView(status, { data }), /待核对 \d+ 条消息/);
+});
+
+test('忽略最后一项后，旧队列状态只保留独立的采集问题', () => {
+  const data = mixedObservationData();
+  const [ignored, completed] = data.sourceApplications;
+  ignored.status = 'protected';
+  ignored.reason = 'user_ignored_unresolved_observation';
+  completed.status = 'no_effect';
+  const status = {
+    available: true,
+    serverManaged: true,
+    applicationCounts: { waiting: 1 },
+    waitingItems: [{ applicationId: ignored.id, reason: 'resume_semantics_missing' }],
+    attribution: {
+      semantic: 1,
+      collection: 1,
+      items: [
+        { id: ignored.factId, category: 'semantic', label: '上次检查发现的旧原因' },
+        { id: 'sample-collection', category: 'collection', label: '采集缺少消息身份' },
+      ],
+    },
+  };
+  const feedback = { applicationIds: [ignored.id], label: '已忽略 1 项等待观察', checking: false };
+  const html = bossIntegrationView(status, { data, feedback });
+  assert.doesNotMatch(html, /上次检查发现的旧原因/);
+  assert.match(html, /采集缺少消息身份/);
+  assert.match(html, /已忽略：<strong>1<\/strong>/);
 });
 
 test('资料确认预览说明有限影响，私有候选转义并保留混合组其他项', () => {

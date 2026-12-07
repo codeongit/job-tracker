@@ -157,7 +157,7 @@ test('并发显示读取共用同一请求，未变版本复用只读工作区�
     revision: 2,
     workspaceId: f.envelope().workspaceId,
   });
-  assert.equal(f.calls.at(-1).headers['If-None-Match'], undefined);
+  assert.equal(f.calls.at(-1).headers['If-None-Match'], '"updated"');
 });
 
 test('本机会话更新时仍按工作区版本检查显示快照', async () => {
@@ -802,6 +802,48 @@ function addBossObservation(state, { messageId, receiptStatus = 'unknown', statu
   return application.id;
 }
 
+test('忽略已显示的等待项在确认前及提交前各核对正式版本，未变时跳过全文和缓存重写', async () => {
+  const state = waitingBossWorkspace();
+  const applicationId = state.data.sourceApplications[0].id;
+  const tag = '"waiting-revision"';
+  const reads = [];
+  const f = fixture({
+    initial: state,
+    cached: state,
+    custom(call, { envelope, publish }) {
+      if (call.path === './__local/workspace') {
+        const status = call.headers['If-None-Match'] === tag ? 304 : 200;
+        reads.push(status);
+        return {
+          ...response(status === 200 ? envelope() : null, status),
+          headers: new Headers({ ETag: tag }),
+        };
+      }
+      if (call.method === 'POST') {
+        assert.equal(call.parsed.type, 'ignore_boss_observations');
+        assert.equal(call.parsed.expectedRevision, 1);
+        const saved = copy(state);
+        Object.assign(saved.data.sourceApplications[0], {
+          status: 'protected',
+          reason: 'user_ignored_unresolved_observation',
+        });
+        return response(publish({ workspace: saved, revision: 2 }));
+      }
+    },
+  });
+  await f.client.readForDisplay();
+  const result = await bossClient.reviewAndIgnoreBossObservations({
+    applicationIds: [applicationId],
+    readWorkspaceForReview: f.client.readForReview,
+    confirm: ({ revision }) => revision === 1,
+    ignoreObservations: f.client.ignoreBossObservations,
+  });
+  assert.deepEqual(reads, [200, 304, 304]);
+  assert.equal(f.cacheWrites, 2);
+  assert.equal(result.ignored, 1);
+  assert.deepEqual(bossWaitingItems(f.cache.data), []);
+});
+
 test('忽略核对从正式快照显示最新观察，并将同一版本绑定到所选等待项命令', async () => {
   const original = waitingBossWorkspace();
   const latest = copy(original);
@@ -1256,15 +1298,21 @@ test('核对快照串行等待已有修改完成，再返回最新正式版本',
 test('核对快照拒绝离线缓存及静态模式，不把旧状态作为可提交依据', async () => {
   let offline = false;
   const f = fixture({
-    custom: () => {
+    custom: (call, { envelope }) => {
       if (offline) throw new TypeError('offline');
+      if (call.path === './__local/workspace')
+        return { ...response(envelope()), headers: new Headers({ ETag: '"online"' }) };
     },
   });
-  await f.client.read();
+  await f.client.readForDisplay();
   const original = structuredClone(f.cache);
   offline = true;
-  assert.deepEqual(await f.client.read(), original);
+  assert.deepEqual(await f.client.readForDisplay(), original);
   await assert.rejects(f.client.readForReview(), { code: 'LOCAL_WORKSPACE_UNAVAILABLE' });
+  assert.equal(f.calls.at(-1).headers['If-None-Match'], '"online"');
+  await assert.rejects(f.client.ignoreBossObservations(['synthetic-id'], 1), {
+    code: 'LOCAL_WORKSPACE_UNAVAILABLE',
+  });
   assert.deepEqual(f.cache, original);
   assert.equal(f.calls.filter((call) => call.method === 'POST').length, 0);
   const website = fixture({ hostname: 'example.com' });

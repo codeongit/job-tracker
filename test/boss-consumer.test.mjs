@@ -9,7 +9,7 @@ import { WorkspaceStore } from '../scripts/workspace-store.mjs';
 import { validateBossBatch as validateQueuedBossBatch } from '../scripts/boss/delivery/inbox.mjs';
 import { emptyData, live, markManualFields } from '../dist/model.js';
 import { freezeWorkspaceForDisplay } from '../dist/display-snapshot.js';
-import { bossFactId } from '../dist/source-identity.js';
+import { bossApplicationId, bossFactId } from '../dist/source-identity.js';
 import {
   effectiveSourceFacts,
   sourceReviewCounts,
@@ -2202,6 +2202,40 @@ test('人工忽略保留原始观察，重复消费、补证与恢复不应用�
       }),
     { code: 'BOSS_IGNORE_UNSAFE' },
   );
+});
+
+test('同一观察留下旧映射时，批量忽略只接受当前等待应用', () => {
+  const options = { workspaceSourceId: SOURCE_ID, stamp: STAMP };
+  const data = applyBossBatch(
+    boundData(),
+    batch(
+      ['first', 'second'].map((messageId) => event({ jobName: '', intent: 'review', messageId })),
+    ),
+    options,
+  ).data;
+  const [first, second] = data.sourceApplications;
+  const legacyEvent = data.sourceEvents.find((row) => row.factId === first.factId);
+  const legacyFactId = legacyEvent.id.replace('boss-event-', 'boss-fact-');
+  data.sourceFacts.push({
+    ...data.sourceFacts.find((row) => row.id === first.factId),
+    id: legacyFactId,
+    legacyEventId: legacyEvent.id,
+  });
+  const legacyId = bossApplicationId(legacyFactId);
+  data.sourceApplications.unshift({ ...first, id: legacyId, factId: legacyFactId });
+
+  assert.throws(
+    () => ignoreBossObservations(data, { ...options, applicationIds: [second.id, legacyId] }),
+    { code: 'BOSS_IGNORE_UNSAFE' },
+  );
+  assert.ok(data.sourceApplications.every((row) => row.status === 'waiting'));
+  const saved = ignoreBossObservations(data, { ...options, applicationIds: [first.id, second.id] });
+  assert.deepEqual(
+    saved.sourceApplications.map((row) => row.status),
+    ['waiting', 'protected', 'protected'],
+  );
+  assert.equal(bossWaitingItems(saved).length, 0);
+  assert.equal(sourceReviewCounts(saved).ignored, 2);
 });
 
 test('固定忽略命令版本检查、原子失败和丢失回执精确重试', async (t) => {

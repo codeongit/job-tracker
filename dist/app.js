@@ -15,12 +15,14 @@ import {
   settingsView,
   bossObservationReason,
   reconcileBossIgnoreSelection,
+  syncBossIgnoreControls,
   bossDetailsConfirmationView,
 } from './settings-view.js';
 import { createBackup } from './workspace.js';
 import { APP_VERSION } from './version.js';
 import { MAX_BACKUP_BYTES, utf8Bytes } from './limits.js';
 import { createViews } from './views.js';
+import { freezeWorkspaceForDisplay } from './display-snapshot.js';
 import { findCompanyMatches, getFilteredOpportunities } from './jobs.js';
 import { addCalendarDays, getTaskDefaults } from './planning.js';
 import { applyTaskChoice, applyVerificationChoice } from './today.js';
@@ -551,6 +553,8 @@ function render(preserveDrafts = false) {
   }
   renderedView = view;
   restoreSettingsDisclosures();
+  if (view === 'settings' && bossIgnoreSelected.size)
+    syncBossIgnoreControls($('#boss-collection'), bossIgnoreSelected);
   $('#detail-host').innerHTML = selected ? detail() : '';
   for (const form of preservedForms) {
     const replacement = document.getElementById(form.id);
@@ -1287,7 +1291,7 @@ document.addEventListener('change', (e) => {
     if (e.target.checked) bossIgnoreSelected.add(applicationId);
     else bossIgnoreSelected.delete(applicationId);
   }
-  render(true);
+  syncBossIgnoreControls($('#boss-collection'), bossIgnoreSelected);
 });
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('button');
@@ -1401,7 +1405,7 @@ document.addEventListener('click', async (e) => {
     }
     if (b.dataset.bossRefresh) {
       await bossQueue?.run();
-      state = await readState();
+      state = await readStateForDisplay();
       bossIgnoreSelected = reconcileBossIgnoreSelection(
         bossIgnoreSelected,
         bossWaitingItems(state.data),
@@ -1421,7 +1425,8 @@ document.addEventListener('click', async (e) => {
         throw new Error('请先刷新本机状态并处理同步冲突。');
       const applicationIds = [...bossIgnoreSelected];
       if (!applicationIds.length) return;
-      bossIgnoreBusy = true;
+      const displayedBeforeReview = state;
+      bossIgnoreBusy = 'reviewing';
       render(true);
       try {
         const result = await reviewAndIgnoreBossObservations({
@@ -1429,31 +1434,44 @@ document.addEventListener('click', async (e) => {
           readWorkspaceForReview: readStateForReview,
           ignoreObservations: ignoreBossObservations,
           confirm: (reviewed) => {
-            state = reviewed.state;
-            render(true);
-            return confirm(
+            const confirmed = confirm(
               `确认忽略以下 ${reviewed.messageCount} 条消息 / ${reviewed.items.length} 项观察？同一事实后续不再自动应用，原始观察保留。\n\n${reviewed.items.map((item) => `${item.candidateCompany || '未知公司'} / ${item.candidate || '未取得岗位'} · ${bossObservationReason(item)} · ${item.applicationId.slice(-8)}`).join('\n')}`,
             );
+            if (confirmed) {
+              bossIgnoreBusy = 'saving';
+              render(true);
+            } else if (state === displayedBeforeReview) {
+              state = reviewed.state;
+            }
+            return confirmed;
           },
         });
         if (!result) return;
-        state = result.state;
+        state = freezeWorkspaceForDisplay(result.state);
         beginBossCheck(result.applicationIds, `已忽略 ${result.ignored} 项等待观察`, false);
         bossIgnoreSelected.clear();
         channel?.postMessage('changed');
-        await bossQueue?.run();
         notify(`已忽略 ${result.ignored} 项观察。`);
+      } catch (error) {
+        report(error);
+        // A rejected batch is never retried. Load the list for the next decision.
+        try {
+          state = await readStateForDisplay();
+          bossIgnoreSelected = reconcileBossIgnoreSelection(
+            bossIgnoreSelected,
+            bossWaitingItems(state.data),
+          );
+        } catch (refreshError) {
+          notify(`${error.message} 刷新清单失败：${refreshError.message}`);
+        }
+        return;
       } finally {
         bossIgnoreBusy = false;
-        state = await readState();
-        // A rejected batch must stay rejected. Only clean up its now-hidden
-        // selections for a later, explicitly reviewed attempt.
-        bossIgnoreSelected = reconcileBossIgnoreSelection(
-          bossIgnoreSelected,
-          bossWaitingItems(state.data),
-        );
         render(true);
       }
+      // The command response already contains the saved workspace. A full queue
+      // inspection can take minutes and is independent of this user decision.
+      void bossQueue?.run();
       return;
     }
     if (b.dataset.bossBind) {
@@ -1723,9 +1741,6 @@ async function startWorkspace() {
       render(true);
     },
     onStatus: (next) => {
-      if (next.waitingItems && !next.connectionStale && !next.inspectionPending) {
-        bossIgnoreSelected = reconcileBossIgnoreSelection(bossIgnoreSelected, next.waitingItems);
-      }
       bossStatus = next;
       if (view === 'settings' && state) render(true);
     },

@@ -1,5 +1,6 @@
 import { parseBossJobUrl } from '../contracts/job-url.js';
 import { assessBossJobMaterials } from './job-materials.js';
+import { findBossObservationRows } from './observations.js';
 import { validateBossBatch, bossEventDigestInput, bossBatchDigestInput } from '../rules/batch.js';
 export { validateBossBatch } from '../rules/batch.js';
 import { assessBossAttribution, buildBossAttributionContext } from '../rules/attribution.js';
@@ -1069,43 +1070,40 @@ export function ignoreBossObservations(inputData, { applicationIds, workspaceSou
     )
   )
     throw integrationError('忽略观察参数无效。', 'BOSS_IGNORE_INVALID');
-  const data = clone(inputData);
-  const selected = applicationIds.map((id) => {
-    const application = live(data.sourceApplications).find((row) => row.id === id);
-    const fact = application && live(data.sourceFacts).find((row) => row.id === application.factId);
-    const event =
-      application &&
-      live(data.sourceEvents).find((row) => sourceApplicationForEvent(data, row)?.id === id);
-    const accounts =
-      event &&
-      live(data.sourceBindings).filter(
-        (row) =>
-          row.kind === 'account' &&
-          row.platform === 'boss' &&
-          row.accountNamespace === event.accountNamespace,
+  const rows = findBossObservationRows(inputData, applicationIds);
+  const accounts = live(inputData.sourceBindings).filter(
+    (row) => row.kind === 'account' && row.platform === 'boss',
+  );
+  if (
+    rows.length !== applicationIds.length ||
+    rows.some(({ application, fact, events: [event] }) => {
+      const bindings = accounts.filter((row) => row.accountNamespace === event.accountNamespace);
+      return (
+        application.status !== 'waiting' ||
+        event.platform !== 'boss' ||
+        fact.accountNamespace !== event.accountNamespace ||
+        bindings.length !== 1 ||
+        bindings[0].workspaceSourceId !== workspaceSourceId
       );
-    if (
-      !application ||
-      application.status !== 'waiting' ||
-      !fact ||
-      fact.platform !== 'boss' ||
-      !event ||
-      event.platform !== 'boss' ||
-      fact.accountNamespace !== event.accountNamespace ||
-      accounts.length !== 1 ||
-      accounts[0].workspaceSourceId !== workspaceSourceId
-    )
-      throw integrationError('所选观察已变化或来源无效，请刷新后重新核对。', 'BOSS_IGNORE_UNSAFE');
-    return application;
+    })
+  )
+    throw integrationError('所选观察已变化或来源无效，请刷新后重新核对。', 'BOSS_IGNORE_UNSAFE');
+  const selected = new Set(applicationIds);
+  return validateData({
+    ...inputData,
+    sourceApplications: inputData.sourceApplications.map((application) =>
+      selected.has(application.id)
+        ? {
+            ...application,
+            status: 'protected',
+            reason: IGNORED_OBSERVATION_REASON,
+            ruleVersion: SOURCE_RULE_VERSION,
+            appliedAt: '',
+            updatedAt: stamp,
+          }
+        : application,
+    ),
   });
-  for (const application of selected) {
-    application.status = 'protected';
-    application.reason = IGNORED_OBSERVATION_REASON;
-    application.ruleVersion = SOURCE_RULE_VERSION;
-    application.appliedAt = '';
-    application.updatedAt = stamp;
-  }
-  return validateData(data);
 }
 
 // Every ordinary observation, including queue replay, uses the same current

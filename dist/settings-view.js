@@ -11,6 +11,7 @@ import {
 import { BOSS_OBSERVATION_REASONS } from './boss/rules/attribution.js';
 import { live, serialize, equal } from './model.js';
 import { isDisplaySnapshot } from './display-snapshot.js';
+import { isIgnoredObservation, sourceReviewCounts } from './source-ledger.js';
 import {
   bossFailureGuidance,
   bossProcessingFeedback,
@@ -121,6 +122,30 @@ export function reconcileBossIgnoreSelection(selected, items) {
   return new Set([...selected].filter((id) => visible.has(id)));
 }
 
+// The displayed cards can include newer workspace observations than the queue
+// inspection. Reconcile against their actual choices and update only the controls.
+export function syncBossIgnoreControls(panel, selected) {
+  const button = panel?.querySelector('#boss-ignore-selected');
+  if (!button) {
+    selected.clear();
+    return;
+  }
+  let messages = 0;
+  const visibleSelected = new Set();
+  for (const choice of panel.querySelectorAll('[data-boss-ignore-item]')) {
+    const ids = choice.dataset.bossIgnoreItem.split(',');
+    const checked = ids.filter((id) => selected.has(id));
+    if (checked.length) messages++;
+    choice.indeterminate = checked.length > 0 && checked.length < ids.length;
+    for (const id of checked) visibleSelected.add(id);
+  }
+  for (const id of selected) if (!visibleSelected.has(id)) selected.delete(id);
+  const [messageCount, itemCount] = panel.querySelectorAll('[data-boss-selection-summary] strong');
+  messageCount.textContent = String(messages);
+  itemCount.textContent = String(selected.size);
+  button.disabled = Boolean(button.dataset.bossIgnoreBlocked) || !selected.size;
+}
+
 function waitingItemDetails(item, data, event) {
   if (!event) return item;
   const missing = [];
@@ -143,6 +168,22 @@ function settingsSnapshotCache(data) {
   if (!isDisplaySnapshot(data)) return null;
   if (!snapshotCaches.has(data)) snapshotCaches.set(data, {});
   return snapshotCaches.get(data);
+}
+
+// A saved decision can reach the page before the queue finishes its inspection.
+function savedObservationSummary(data) {
+  const cache = settingsSnapshotCache(data);
+  if (cache?.savedSummary) return cache.savedSummary;
+  const summary = {
+    counts: sourceReviewCounts(data),
+    ignoredFacts: new Set(
+      data.sourceApplications
+        .filter((row) => !row.deletedAt && isIgnoredObservation(row))
+        .map((row) => row.factId),
+    ),
+  };
+  if (cache) cache.savedSummary = summary;
+  return summary;
 }
 
 function settingsWaitingItems(data, supplied, sourceId) {
@@ -236,8 +277,9 @@ export function bossIntegrationView(
   if (offline) status = { ...status, connectionStale: true };
   if (!status?.available && !status?.error && !status?.connectionStale)
     return `<section class="panel"><div class="panel-header"><h2 id="boss-card-title" tabindex="-1">BOSS 采集</h2><span class="badge">未启用</span></div><div class="panel-body"><p>本机 BOSS 接入尚未启用。</p></div></section>`;
+  const savedSummary = feedback && data ? savedObservationSummary(data) : null;
   const tracking = status.tracking || {},
-    counts = status.applicationCounts || {},
+    counts = savedSummary?.counts || status.applicationCounts || {},
     attribution = status.attribution || {},
     accounts = status.accounts || [],
     restoreReview = status.restoreReview || [],
@@ -437,17 +479,19 @@ export function bossIntegrationView(
   const selectionDisabled = !status.serverManaged || busy;
   const blockedReason = offline
     ? '本机服务尚未连接，恢复后才能确认。'
-    : busy
-      ? '正在保存，请稍候。'
-      : pendingConflict
-        ? '请先处理同步冲突；可以先勾选，冲突处理后再确认。'
-        : status.connectionStale || status.error
-          ? '状态尚未更新，可以先勾选；刷新成功后才能确认忽略。'
-          : !status.serverManaged
-            ? '忽略观察需要连接本机服务。'
-            : status.inspectionPending
-              ? '本机材料正在处理；忽略前会读取最新记录供你确认。'
-              : '';
+    : busy === 'reviewing'
+      ? '正在读取最新记录，请稍候。'
+      : busy
+        ? '正在保存，请稍候。'
+        : pendingConflict
+          ? '请先处理同步冲突；可以先勾选，冲突处理后再确认。'
+          : status.connectionStale || status.error
+            ? '状态尚未更新，可以先勾选；刷新成功后才能确认忽略。'
+            : !status.serverManaged
+              ? '忽略观察需要连接本机服务。'
+              : status.inspectionPending
+                ? '本机材料正在处理；忽略前会读取最新记录供你确认。'
+                : '';
   const groups = [
     {
       title: '需要核对',
@@ -520,6 +564,7 @@ export function bossIntegrationView(
       })
       .join('') +
     (attribution.items || [])
+      .filter((item) => item.category === 'collection' || !savedSummary?.ignoredFacts.has(item.id))
       .filter(
         (item) => !waitingItems.length || !['insufficient', 'semantic'].includes(item.category),
       )
@@ -532,7 +577,7 @@ export function bossIntegrationView(
     .flatMap((item) => item.waitingApplicationIds)
     .filter((id) => selected.has(id)).length;
   const ignoreAction = waitingItems.some((item) => item.waitingApplicationIds.length)
-    ? `<div class="boss-ignore-actions"><p>已选 <strong>${selectedMessages}</strong> 条消息 / <strong>${selectedCount}</strong> 项观察。忽略后原始记录保留，同一事实不再自动应用，新消息继续处理。</p>${blockedReason ? `<p role="status">${blockedReason}</p>${pendingConflict ? '<button class="text-button" data-action="resolve-pending">处理同步冲突</button>' : ''}` : ''}<div class="button-row"><button class="secondary" id="boss-ignore-selected" data-boss-ignore="true" ${ignoreDisabled || !selectedCount ? 'disabled' : ''}>忽略所选观察</button><button class="text-button" data-boss-refresh="true" ${busy ? 'disabled' : ''}>刷新本机状态</button></div></div>`
+    ? `<div class="boss-ignore-actions"><p data-boss-selection-summary>已选 <strong>${selectedMessages}</strong> 条消息 / <strong>${selectedCount}</strong> 项观察。忽略后原始记录保留，同一事实不再自动应用，新消息继续处理。</p>${blockedReason ? `<p role="status">${blockedReason}</p>${pendingConflict ? '<button class="text-button" data-action="resolve-pending">处理同步冲突</button>' : ''}` : ''}<div class="button-row"><button class="secondary" id="boss-ignore-selected"${ignoreDisabled ? ' data-boss-ignore-blocked="true"' : ''} data-boss-ignore="true" ${ignoreDisabled || !selectedCount ? 'disabled' : ''}>${busy === 'reviewing' ? '正在核对所选观察…' : busy === 'saving' ? '正在保存忽略决定…' : '忽略所选观察'}</button><button class="text-button" data-boss-refresh="true" ${busy ? 'disabled' : ''}>刷新本机状态</button></div></div>`
     : '';
   const historyStats = history
     ? bossStats([
@@ -570,7 +615,7 @@ export function bossIntegrationView(
     feedback,
   );
   const waitingSummary = waitingItems.length
-    ? `待核对 ${waitingItems.length} 条消息 · ${waitingItems.reduce((sum, group) => sum + group.observations.length, 0)} 项观察`
+    ? `待核对 ${waitingItems.length} 条消息 · ${waitingItems.reduce((sum, group) => sum + group.applicationIds.length, 0)} 项观察`
     : '';
   const systemWaiting =
     Number(detail?.pending || 0) +

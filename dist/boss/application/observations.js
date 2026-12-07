@@ -7,7 +7,6 @@ import {
   sourceApplicationForEvent,
   SOURCE_RULE_VERSION,
 } from '../../source-ledger.js';
-import { bossFactId, hasBossFactIdentity } from '../../source-identity.js';
 
 export const USER_JOB_DETAILS_REASON = 'user_confirmed_job_details';
 
@@ -25,6 +24,28 @@ function accountBound(data, accountNamespace, workspaceSourceId) {
   );
   return rows.length === 1 && rows[0].workspaceSourceId === workspaceSourceId;
 }
+// Look up the entire selection against one version of the source ledger. Deleted
+// evidence and shadowed legacy applications must never authorize a manual decision.
+export function findBossObservationRows(data, applicationIds) {
+  const selected = new Set(applicationIds);
+  const byFact = indexSourceApplications(data);
+  const facts = new Map(live(data.sourceFacts).map((row) => [row.id, row]));
+  const matches = new Map();
+  for (const event of live(data.sourceEvents)) {
+    const application = sourceApplicationForEvent(data, event, byFact);
+    if (!application || !selected.has(application.id)) continue;
+    let row = matches.get(application.id);
+    if (!row) {
+      const fact = facts.get(application.factId);
+      if (fact?.platform !== 'boss') continue;
+      row = { application, fact, events: [] };
+      matches.set(application.id, row);
+    }
+    row.events.push(event);
+  }
+  return applicationIds.map((id) => matches.get(id)).filter(Boolean);
+}
+
 function selectedRows(data, applicationIds) {
   if (
     !Array.isArray(applicationIds) ||
@@ -34,34 +55,9 @@ function selectedRows(data, applicationIds) {
     applicationIds.some((id) => typeof id !== 'string' || !id)
   )
     unsafe();
-  const selectedIds = new Set(applicationIds),
-    applications = new Map(),
-    applicationsByFact = new Map(),
-    facts = new Map(live(data.sourceFacts).map((row) => [row.id, row])),
-    eventsByApplication = new Map();
-  for (const application of live(data.sourceApplications)) {
-    applications.set(application.id, application);
-    if (!applicationsByFact.has(application.factId))
-      applicationsByFact.set(application.factId, application);
-  }
-  // Match the legacy/semantic lookup without scanning every application per event.
-  for (const event of live(data.sourceEvents)) {
-    const factId = event.factId || (hasBossFactIdentity(event) ? bossFactId(event) : '');
-    const application =
-      applicationsByFact.get(factId) ||
-      applicationsByFact.get(event.id.replace(/^boss-event-/, 'boss-fact-'));
-    if (!application || !selectedIds.has(application.id)) continue;
-    const events = eventsByApplication.get(application.id) || [];
-    events.push(event);
-    eventsByApplication.set(application.id, events);
-  }
-  return applicationIds.map((id) => {
-    const application = applications.get(id);
-    const fact = application && facts.get(application.factId);
-    const events = eventsByApplication.get(id);
-    if (!application || !fact || !events?.length || fact.platform !== 'boss') unsafe();
-    return { application, fact, events };
-  });
+  const rows = findBossObservationRows(data, applicationIds);
+  if (rows.length !== applicationIds.length) unsafe();
+  return rows;
 }
 function checkBossJobDetails(
   data,
