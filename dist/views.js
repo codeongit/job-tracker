@@ -216,7 +216,6 @@ export function createViews(context, pendingTasks) {
         currentDate,
       ),
       addedToday = unplanned.filter((row) => row.addedToday),
-      olderUnplanned = unplanned.filter((row) => !row.addedToday),
       sourceReviews = observationsFor(state.data).reviews,
       organizeCount = undated.length + suggestions.length + unplanned.length + sourceReviews.length;
     const group = (title, rows) =>
@@ -232,24 +231,6 @@ export function createViews(context, pendingTasks) {
       rows.length
         ? `<section class="panel"${id ? ` id="${id}" tabindex="-1"` : ''}><div class="panel-header"><h3>${esc(title)}</h3><span class="count">${rows.length} 个岗位</span></div>${rows.map(({ opportunity: o, addedToday }) => `<div class="action-row"><div class="action-main"><button class="company" data-job="${esc(o.id)}">${esc(o.company)}</button><div class="action-text">${esc(o.role)}</div><div class="action-meta">${addedToday ? '今天新增 · ' : ''}首次联系：${esc(o.appliedAt || '日期未填')}</div></div><button class="secondary" data-plan-job="${esc(o.id)}">安排下一步</button></div>`).join('')}</section>`
         : '';
-    const suggestionGroup = suggestions.length
-      ? `<section class="panel"><div class="panel-header"><h3>建议核实</h3><span class="count">${suggestions.length} 项</span></div>${suggestions.map(({ opportunity: o, kind, prompt, doneLabel }) => `<div class="action-row"><div class="action-main"><button class="company" data-job="${esc(o.id)}">${esc(o.company)}</button><div class="action-text">${esc(prompt)}</div><div class="action-meta">${esc(o.role)} · 原记录：${esc(o.rawStatus || o.resumeState)}</div></div><div class="action-choices"><button class="secondary" data-suggestion-kind="${esc(kind)}" data-suggestion-choice="done" data-opportunity-id="${esc(o.id)}">${esc(doneLabel)}</button><button class="text-button" data-suggestion-kind="${esc(kind)}" data-suggestion-choice="pending" data-opportunity-id="${esc(o.id)}">加入今日行动</button></div></div>`).join('')}</section>`
-      : '';
-    const sourceReviewGroup = sourceReviews.length
-      ? `<section class="panel"><div class="panel-header"><h3>BOSS 接入待核对</h3><span class="count">${sourceReviews.length} 项</span></div>${sourceReviews
-          .map((event) => {
-            const opportunity = live(state.data.opportunities).find(
-              (row) => row.id === event.opportunityId,
-            );
-            return `<div class="action-row"><div class="action-main">${opportunity ? `<button class="company" data-job="${esc(opportunity.id)}">${esc(event.company || opportunity.company)}</button>` : `<span class="company">${esc(event.company || '公司待核对')}</span>`}<div class="action-text">${esc(event.jobName || '岗位名称待核对')}</div><div class="action-meta">${esc(event.contact || '招聘者未标记')} · 来源身份或字段存在冲突，未自动建档</div></div><span class="badge warn">待核对</span></div>`;
-          })
-          .join('')}</section>`
-      : '';
-    const upcomingByDate = new Map();
-    for (const task of upcoming) {
-      if (!upcomingByDate.has(task.dueAt)) upcomingByDate.set(task.dueAt, []);
-      upcomingByDate.get(task.dueAt).push(task);
-    }
     const tabs = [
         ['today', '今天', due.length],
         ['upcoming', '接下来', upcoming.length],
@@ -259,11 +240,31 @@ export function createViews(context, pendingTasks) {
       empty = (text, caption) =>
         `<section class="panel empty"><h3>${text}</h3><p>${caption}</p><button class="secondary" data-view="list">查看岗位</button></section>`;
     let content;
-    if (actionTab === 'upcoming')
+    if (actionTab === 'upcoming') {
+      const upcomingByDate = new Map();
+      for (const task of upcoming) {
+        if (!upcomingByDate.has(task.dueAt)) upcomingByDate.set(task.dueAt, []);
+        upcomingByDate.get(task.dueAt).push(task);
+      }
       content =
         [...upcomingByDate].map(([date, rows]) => group(readableDate(date), rows)).join('') ||
         empty('还没有未来行动', '可以从岗位详情安排下一次跟进。');
-    else if (actionTab === 'organize')
+    } else if (actionTab === 'organize') {
+      const suggestionGroup = suggestions.length
+        ? `<section class="panel"><div class="panel-header"><h3>建议核实</h3><span class="count">${suggestions.length} 项</span></div>${suggestions.map(({ opportunity: o, kind, prompt, doneLabel }) => `<div class="action-row"><div class="action-main"><button class="company" data-job="${esc(o.id)}">${esc(o.company)}</button><div class="action-text">${esc(prompt)}</div><div class="action-meta">${esc(o.role)} · 原记录：${esc(o.rawStatus || o.resumeState)}</div></div><div class="action-choices"><button class="secondary" data-suggestion-kind="${esc(kind)}" data-suggestion-choice="done" data-opportunity-id="${esc(o.id)}">${esc(doneLabel)}</button><button class="text-button" data-suggestion-kind="${esc(kind)}" data-suggestion-choice="pending" data-opportunity-id="${esc(o.id)}">加入今日行动</button></div></div>`).join('')}</section>`
+        : '';
+      const opportunitiesById = new Map(
+        sourceReviews.length ? live(state.data.opportunities).map((row) => [row.id, row]) : [],
+      );
+      const sourceReviewGroup = sourceReviews.length
+        ? `<section class="panel"><div class="panel-header"><h3>BOSS 接入待核对</h3><span class="count">${sourceReviews.length} 项</span></div>${sourceReviews
+            .map((event) => {
+              const opportunity = opportunitiesById.get(event.opportunityId);
+              return `<div class="action-row"><div class="action-main">${opportunity ? `<button class="company" data-job="${esc(opportunity.id)}">${esc(event.company || opportunity.company)}</button>` : `<span class="company">${esc(event.company || '公司待核对')}</span>`}<div class="action-text">${esc(event.jobName || '岗位名称待核对')}</div><div class="action-meta">${esc(event.contact || '招聘者未标记')} · 来源身份或字段存在冲突，未自动建档</div></div><span class="badge warn">待核对</span></div>`;
+            })
+            .join('')}</section>`
+        : '';
+      const olderUnplanned = unplanned.filter((row) => !row.addedToday);
       content =
         sourceReviewGroup +
           suggestionGroup +
@@ -271,7 +272,7 @@ export function createViews(context, pendingTasks) {
           unplannedGroup('今天新增 · 未设下一步', addedToday, 'new-unplanned') +
           unplannedGroup('其他未设下一步', olderUnplanned) ||
         empty('当前没有待整理事项', '核实事项、未设日期的行动和未安排的岗位会出现在这里。');
-    else
+    } else
       content =
         (addedToday.length
           ? `<button class="organize-new-entry" data-organize-new><span>今天新增 · 待安排</span><strong>${addedToday.length} 个岗位 →</strong></button>`

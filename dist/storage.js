@@ -147,6 +147,7 @@ export const prepareLocalWorkspaceMigration = (drafts) => service().prepareImpor
 export const initializeLocalWorkspace = (prepared, drafts) =>
   service().importCurrent(prepared, drafts);
 export const storageStatus = () => service().status();
+export const getLocalSshConnection = () => service().getSshConnection();
 export async function editData(transform, options = {}) {
   if (await service().active()) {
     const result = await service().editData(transform, options);

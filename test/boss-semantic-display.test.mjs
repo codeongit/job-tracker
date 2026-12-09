@@ -350,3 +350,33 @@ test('同一工作区的岗位筛选、详情与行动复用来源事实，替�
   data = replacement;
   assert.match(views.jobResults(), /平台观察：对方已读/);
 });
+
+test('今天和接下来显示待整理计数，切到待整理时才渲染核对明细', () => {
+  const state = initialWorkspace();
+  state.data.opportunities.push({ id: 'job', stage: '已结束' });
+  let displayed = 0;
+  state.data.sourceEvents.push({
+    id: 'synthetic-event',
+    factId: 'synthetic-fact',
+    opportunityId: 'job',
+    status: 'review',
+    get company() {
+      displayed++;
+      return '<待核对公司>';
+    },
+  });
+  let actionTab = 'today';
+  const views = createViews(
+    () => ({ state, actionTab }),
+    () => [],
+  );
+  for (actionTab of ['today', 'upcoming']) {
+    const html = views.todayView();
+    assert.match(html, /待整理<span>1<\/span>/);
+    assert.doesNotMatch(html, /待核对公司/);
+    assert.equal(displayed, 0);
+  }
+  actionTab = 'organize';
+  assert.match(views.todayView(), /data-job="job">&lt;待核对公司&gt;/);
+  assert.equal(displayed, 1);
+});

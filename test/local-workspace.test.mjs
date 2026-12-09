@@ -120,6 +120,88 @@ function populatedWorkspace() {
   return value;
 }
 
+test('已绑定的首屏在缓存写完前显示，后续读取等待缓存结果再核对版本', async (t) => {
+  for (const failFirstWrite of [false, true]) {
+    await t.test(failFirstWrite ? '缓存失败后重取' : '缓存成功后条件读取', async () => {
+      const started = Promise.withResolvers();
+      const finish = Promise.withResolvers();
+      const initial = populatedWorkspace();
+      let firstWrite = true;
+      const tag = '"first"';
+      const f = fixture({
+        initial,
+        authorityValue: JSON.stringify({ workspaceId: '00000000-0000-4000-8000-000000000001' }),
+        async beforeCacheWrite() {
+          if (!firstWrite) return;
+          firstWrite = false;
+          started.resolve();
+          await finish.promise;
+          if (failFirstWrite) throw new Error('quota');
+        },
+        custom(call, { envelope }) {
+          if (call.path !== './__local/workspace') return;
+          const unchanged = call.headers['If-None-Match'] === tag;
+          return {
+            ...response(envelope(), unchanged ? 304 : 200),
+            headers: new Headers({ ETag: tag }),
+          };
+        },
+      });
+      const loading = f.client.readForDisplay();
+      assert.equal(loading, f.client.readForDisplay());
+      await started.promise;
+      let next;
+      try {
+        const visible = await Promise.race([
+          loading,
+          new Promise((resolve) => setImmediate(() => resolve(null))),
+        ]);
+        assert.deepEqual(visible, initial);
+        assert.ok(Object.isFrozen(visible.data.opportunities[0]));
+        assert.deepEqual(f.cache, initialWorkspace());
+        const requestCount = f.calls.length;
+        next = f.client.readForReview();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(f.calls.length, requestCount);
+      } finally {
+        finish.resolve();
+      }
+      assert.deepEqual((await next).state, initial);
+      assert.equal(f.calls.at(-1).headers['If-None-Match'], failFirstWrite ? undefined : tag);
+      assert.equal(f.cacheFailures, failFirstWrite ? 1 : 0);
+      assert.deepEqual(f.cache, initial);
+    });
+  }
+});
+
+test('首次绑定仍等待缓存初始化，显示时保留已核对的浏览器记录', async () => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const initial = populatedWorkspace();
+  const f = fixture({
+    initial,
+    cached: initial,
+    async beforeCacheWrite() {
+      started.resolve();
+      await finish.promise;
+    },
+  });
+  const display = f.client.readForDisplay();
+  await started.promise;
+  try {
+    assert.equal(
+      await Promise.race([
+        display,
+        new Promise((resolve) => setImmediate(() => resolve('still loading'))),
+      ]),
+      'still loading',
+    );
+  } finally {
+    finish.resolve();
+  }
+  assert.deepEqual(await display, f.cache);
+});
+
 test('并发显示读取共用同一请求，未变版本复用只读工作区，更新后替换', async () => {
   let changed = false;
   let reads = 0;
@@ -164,11 +246,15 @@ test('并发显示读取共用同一请求，未变版本复用只读工作区�
 
 test('本机会话更新时仍按工作区版本检查显示快照', async () => {
   let session = '1'.repeat(64);
+  let target = { owner: 'synthetic', repo: 'example', path: 'data.json' };
+  const initial = { ...initialWorkspace(), config: target };
   const tag = '"unchanged"';
   const f = fixture({
+    initial,
+    cached: initial,
     custom(call, { envelope }) {
       if (call.path === './__local/session')
-        return response({ localWorkspaceEnabled: true, session });
+        return response({ localWorkspaceEnabled: true, enabled: true, session, target });
       if (call.headers['X-Job-Tracker-Session'] !== session) return response({}, 403);
       const same = call.headers['If-None-Match'] === tag;
       return {
@@ -178,9 +264,33 @@ test('本机会话更新时仍按工作区版本检查显示快照', async () =>
     },
   });
   const first = await f.client.readForDisplay();
+  assert.deepEqual(f.client.getSshConnection(), { session, target });
+  assert.deepEqual(first.config, target);
+  assert.deepEqual(f.client.status(), { local: true, offline: false });
+  assert.equal(f.calls.filter((call) => call.path === './__local/session').length, 1);
   session = '2'.repeat(64);
+  target = { ...target, repo: 'second-example' };
   assert.strictEqual(await f.client.readForDisplay(), first);
+  assert.deepEqual(f.client.getSshConnection(), { session, target });
+  assert.notDeepEqual(first.config, target);
+  assert.equal(f.calls.filter((call) => call.path === './__local/session').length, 2);
   assert.equal(f.cacheWrites, 1);
+});
+
+test('仅提供 SSH 的旧服务可用于静态工作区，已绑定但失联的工作区保留只读缓存', async () => {
+  const target = { owner: 'synthetic', repo: 'example', path: 'data.json' };
+  const session = 'e'.repeat(64);
+  const custom = () => response({ enabled: true, target, session });
+  const legacy = fixture({ custom });
+  assert.equal(await legacy.client.readForDisplay(), null);
+  assert.deepEqual(legacy.client.getSshConnection(), { target, session });
+  const bound = fixture({ custom, authorityValue: '1' });
+  await bound.client.readForDisplay();
+  assert.deepEqual(bound.client.status(), { local: true, offline: true });
+  assert.equal(bound.client.getSshConnection(), null);
+  const unconfigured = fixture();
+  await unconfigured.client.readForDisplay();
+  assert.equal(unconfigured.client.getSshConnection(), null);
 });
 
 test('写命令前后的两个显示读取分别看到提交前后的正式版本', async () => {

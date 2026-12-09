@@ -2,17 +2,6 @@ import { RemoteError } from './github.js';
 import { serializeForSync } from './limits.js';
 import { validateData } from './model.js';
 import { migrateData } from './workspace.js';
-export async function discoverLocalSsh(fetcher = fetch) {
-  if (!['127.0.0.1', 'localhost'].includes(location.hostname)) return null;
-  try {
-    const r = await fetcher('./__local/session', { cache: 'no-store' });
-    if (!r.ok) return null;
-    const info = await r.json();
-    return info.enabled && info.session && info.target ? info : null;
-  } catch {
-    return null;
-  }
-}
 export function localSshClient(session, fetcher = fetch) {
   async function request(method, body) {
     let res;
