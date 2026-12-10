@@ -13,6 +13,7 @@ export function createBossDetailReview({
     details: null,
     loading: false,
     busy: false,
+    stopping: false,
     stale: false,
     error: '',
     feedback: '',
@@ -97,22 +98,27 @@ export function createBossDetailReview({
       });
     }
   }
+  let refreshing = null;
+  function refresh() {
+    if (refreshing) return refreshing;
+    if (state.busy) return Promise.resolve(null);
+    publish({ loading: true, error: '' });
+    refreshing = read()
+      .catch((error) => {
+        publish({ stale: true, error: `任务清单刷新失败。${error.message}` });
+        return null;
+      })
+      .finally(() => {
+        refreshing = null;
+        publish({ loading: false });
+      });
+    return refreshing;
+  }
   return {
     getState: () => copy(state),
-    async refresh() {
-      if (state.loading || state.busy) return state.details;
-      publish({ loading: true, error: '' });
-      try {
-        return await read();
-      } catch (error) {
-        publish({ stale: true, error: error.message });
-        return null;
-      } finally {
-        publish({ loading: false });
-      }
-    },
+    refresh,
     async resolve(jobId, reason, confirm) {
-      if (state.busy || state.pendingCommand) return;
+      if (state.stopping || state.busy || state.loading || state.pendingCommand) return;
       publish({ busy: true, error: '', feedback: '' });
       try {
         const details = await read(),
@@ -140,7 +146,7 @@ export function createBossDetailReview({
       }
     },
     async reconcile() {
-      if (state.busy || !state.pendingCommand) return;
+      if (state.stopping || state.busy || state.loading || !state.pendingCommand) return;
       publish({ busy: true, error: '' });
       try {
         await submit(copy(state.pendingCommand));
@@ -149,7 +155,14 @@ export function createBossDetailReview({
       }
     },
     async retry(jobId, confirm) {
-      if (state.busy || state.pendingCommand || state.retryUnconfirmed) return;
+      if (
+        state.stopping ||
+        state.busy ||
+        state.loading ||
+        state.pendingCommand ||
+        state.retryUnconfirmed
+      )
+        return;
       publish({ busy: true, error: '', feedback: '' });
       try {
         const details = await read(),
@@ -193,17 +206,20 @@ export function createBossDetailReview({
       }
     },
     async stop(confirm) {
-      if (state.busy) return;
-      if (!(await confirm())) return;
-      publish({ busy: true, error: '', feedback: '' });
+      if (state.stopping || state.busy) return;
+      if (!(await confirm()) || state.stopping || state.busy) return;
+      publish({ stopping: true, error: '', feedback: '' });
       try {
         await client.stopTracking();
-        publish({ feedback: '跟踪已停止，当前轮次已收尾。' });
-        await read();
+        publish({ feedback: '本次停止请求已完成，跟踪已停止。' });
+        // An earlier request may still carry the lifecycle from before the stop.
+        await refreshing;
+        await refresh();
       } catch (error) {
+        await refreshing;
         publish({ stale: true, error: `停止结果尚未确认，请刷新状态。${error.message}` });
       } finally {
-        publish({ busy: false });
+        publish({ stopping: false });
       }
     },
   };

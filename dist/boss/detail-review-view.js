@@ -17,19 +17,29 @@ export function bossDetailReviewView(
   state = {},
   { offline = false, pendingConflict = false } = {},
 ) {
-  const { details, loading, busy, stale, error, feedback, pendingCommand, retryUnconfirmed } =
-    state;
+  const {
+    details,
+    loading,
+    busy,
+    stopping,
+    stale,
+    error,
+    feedback,
+    pendingCommand,
+    retryUnconfirmed,
+  } = state;
   const button = (action, label, row, disabled = false) =>
     `<button class="secondary" data-boss-detail-action="${action}"${row ? ` data-boss-detail-job="${esc(row.jobId)}"` : ''}${disabled ? ' disabled' : ''}>${label}</button>`;
   const refresh = button(
     'refresh',
     loading ? '正在刷新…' : '处理详情异常 / 刷新',
     null,
-    Boolean(loading || busy || offline),
+    Boolean(loading || busy),
   );
-  if (!details && !error && !loading) return `<div class="button-row">${refresh}</div>`;
+  if (!details && !error && !loading && !offline) return `<div class="button-row">${refresh}</div>`;
   const cannotChange = Boolean(
     offline ||
+    stopping ||
     busy ||
     loading ||
     stale ||
@@ -73,5 +83,17 @@ export function bossDetailReviewView(
         : `${edit}${button('manual_details', '资料已补齐，停止详情采集', row, cannotChange || !row.canCompleteWithDetails || pendingConflict)}${button('not_needed', '无需继续采集详情', row, cannotChange)}${button('retry', '仅重试此岗位一次', row, cannotChange || !row.canRetry || Boolean(retryUnconfirmed))}`;
     return `<li class="boss-observation-card"><strong>${esc(label)}</strong>${row.contact ? `<small>${esc(row.contact)}</small>` : ''}${result}<div class="button-row">${link}${actions}</div>${!record && !row.canCompleteWithDetails && row.completionBlockedReason ? `<small>${esc(row.completionBlockedReason)}</small>` : ''}${row.error ? `<details><summary>技术详情</summary><code>${esc(row.error)}</code></details>` : ''}</li>`;
   };
-  return `<section class="section-gap" aria-label="岗位详情人工处理"><h3>岗位详情人工处理</h3><p>人工处理只结束详情采集待办，不确认消息归属、不结束岗位跟进。决定仅此电脑生效，重启保留，不随求职资料备份或同步。</p><div class="button-row">${refresh}${details && details.lifecycle !== 'stopped' ? button('stop', '先停止跟踪', null, Boolean(busy || offline)) : ''}</div>${details?.cycleInProgress ? '<p role="status">当前轮次正在收尾，请等待后刷新；不会另发平台请求。</p>' : ''}${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}${feedback ? `<p role="status">${esc(feedback)}</p>` : ''}${pendingCommand ? `<p>原人工处理请求的结果尚未确认。</p>${button('reconcile', '核对原处理请求', null, Boolean(busy || offline))}` : ''}${retryUnconfirmed ? '<p>一次详情补查的结果正在核对，刷新只读取本机状态，不会重发补查。</p>' : ''}${tasks.length ? `<ul class="boss-observation-list">${tasks.map((row) => card(row)).join('')}</ul>` : details && !stale ? '<p>当前没有待人工处理的详情采集任务。</p>' : ''}${records.length ? `<details data-settings-details="boss-detail-resolutions" open><summary>人工处理记录 · ${records.length} 项</summary><ul class="boss-observation-list">${records.map((row) => card(row, true)).join('')}</ul></details>` : ''}</section>`;
+  let trackingMessage = '';
+  if (stopping) trackingMessage = '已请求停止跟踪，正在等待本机确认。期间可刷新任务清单。';
+  else if (!offline && !stale) {
+    if (details?.lifecycle === 'stopped' && details.cycleInProgress)
+      trackingMessage = '跟踪已停止，仍有轮次尚未结束。请稍后刷新清单，再处理采集决定。';
+    else if (details?.lifecycle === 'paused')
+      trackingMessage = '跟踪已暂停。如需处理采集决定，请先停止跟踪。';
+    else if (details?.lifecycle === 'running')
+      trackingMessage = details.cycleInProgress
+        ? '当前轮次正在运行。如需处理采集决定，请先停止跟踪。'
+        : '跟踪已开启。如需处理采集决定，请先停止跟踪。';
+  }
+  return `<section class="section-gap" aria-label="岗位详情人工处理"><h3>岗位详情人工处理</h3><p>人工处理只结束详情采集待办，不确认消息归属、不结束岗位跟进。决定仅此电脑生效，重启保留，不随求职资料备份或同步。</p><div class="button-row">${refresh}${details && details.lifecycle !== 'stopped' ? button('stop', '先停止跟踪', null, Boolean(stopping || busy || offline)) : ''}</div>${offline ? '<p role="status">本机工作区当前只读。可刷新任务清单，工作区连接恢复后即可操作。</p>' : ''}${trackingMessage ? `<p role="status">${trackingMessage}</p>` : ''}${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}${feedback ? `<p role="status">${esc(feedback)}</p>` : ''}${pendingCommand ? `<p>原人工处理请求的结果尚未确认。</p>${button('reconcile', '核对原处理请求', null, Boolean(stopping || loading || busy || offline))}` : ''}${retryUnconfirmed ? '<p>一次详情补查的结果正在核对，刷新只读取本机状态，不会重发补查。</p>' : ''}${tasks.length ? `<ul class="boss-observation-list">${tasks.map((row) => card(row)).join('')}</ul>` : details && !stale ? '<p>当前没有待人工处理的详情采集任务。</p>' : ''}${records.length ? `<details data-settings-details="boss-detail-resolutions" open><summary>人工处理记录 · ${records.length} 项</summary><ul class="boss-observation-list">${records.map((row) => card(row, true)).join('')}</ul></details>` : ''}</section>`;
 }

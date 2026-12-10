@@ -56,3 +56,22 @@ test('失联不抹去原故障，未知人工请求可精确核对，异常链�
   assert.match(html, /data-boss-detail-action="not_needed"[^>]*disabled/);
   assert.doesNotMatch(html, /private-command/);
 });
+
+test('详情清单区分正常采集、停止后的在途轮次和工作区离线', () => {
+  const details = { lifecycle: 'running', cycleInProgress: true, items: [active] };
+  const running = bossDetailReviewView({ details });
+  assert.match(running, /轮次正在运行/);
+  assert.doesNotMatch(running, /正在收尾/);
+  assert.match(running, /data-boss-detail-action="stop">/);
+  const closing = bossDetailReviewView({ details: { ...details, lifecycle: 'stopped' } });
+  assert.match(closing, /跟踪已停止.*轮次.*尚未结束/);
+  assert.match(closing, /data-boss-detail-action="not_needed"[^>]*disabled/);
+  const paused = bossDetailReviewView({ details: { ...details, lifecycle: 'paused' } });
+  assert.match(paused, /跟踪已暂停.*先停止跟踪/);
+  assert.match(paused, /data-boss-detail-action="stop">/);
+  const offline = bossDetailReviewView({ details }, { offline: true });
+  assert.match(offline, /本机工作区.*只读/);
+  assert.match(offline, /data-boss-detail-action="refresh">/);
+  for (const action of ['edit', 'stop', 'not_needed', 'retry'])
+    assert.match(offline, new RegExp(`data-boss-detail-action="${action}"[^>]*disabled`));
+});
