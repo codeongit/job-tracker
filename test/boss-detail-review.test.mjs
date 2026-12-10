@@ -72,9 +72,15 @@ test('等待停止命令时仍可刷新、补建岗位资料，重复停止和�
   const fresh = await review.refresh();
   assert.equal(fresh.lifecycle, 'stopped');
   const html = bossDetailReviewView(review.getState());
-  assert.match(html, /等待.*停止|正在停止/);
-  for (const action of ['refresh', 'edit'])
-    assert.doesNotMatch(html, new RegExp(`data-boss-detail-action="${action}"[^>]*disabled`));
+  assert.match(html, /已请求停止跟踪，正在等待本机确认/);
+  const assertEnabled = (markup, action) => {
+    const button = markup.match(
+      new RegExp(`<button\\b[^>]*data-boss-detail-action="${action}"[^>]*>`),
+    );
+    assert.ok(button, `应显示 ${action} 按钮`);
+    assert.doesNotMatch(button[0], /\bdisabled\b/);
+  };
+  for (const action of ['refresh', 'edit']) assertEnabled(html, action);
   for (const action of ['not_needed', 'retry'])
     assert.match(html, new RegExp(`data-boss-detail-action="${action}"[^>]*disabled`));
   const confirm = () => assert.fail('停止请求返回前不应再次确认操作');
@@ -85,11 +91,8 @@ test('等待停止命令时仍可刷新、补建岗位资料，重复停止和�
   await stopping;
   assert.equal(stops, 1);
   assert.match(review.getState().feedback, /已停止/);
-  assert.doesNotMatch(review.getState().error, /.+/);
-  assert.doesNotMatch(
-    bossDetailReviewView(review.getState()),
-    /data-boss-detail-action="not_needed"[^>]*disabled/,
-  );
+  assert.equal(review.getState().error, '');
+  assertEnabled(bossDetailReviewView(review.getState()), 'not_needed');
 });
 
 test('停止前发出的旧刷新迟到时，最终清单保留停止后的核对结果', async () => {
