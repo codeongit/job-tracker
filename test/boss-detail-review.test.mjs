@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createBossDetailReview } from '../dist/boss/detail-review.js';
+import { bossDetailReviewView } from '../dist/boss/detail-review-view.js';
 import { bossInboxClient } from '../dist/boss/client.js';
 
 const accountNamespace = `boss-geek:${'a'.repeat(64)}`;
@@ -46,6 +47,109 @@ const decidedDetails = (reason = 'not_needed', revision = 4) => ({
       },
     },
   ],
+});
+
+test('等待停止命令时仍可刷新、补建岗位资料，重复停止和采集操作保持禁用', async () => {
+  const stopReply = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  let current = { ...details(), lifecycle: 'running', cycleInProgress: true };
+  current.items[0].canCreateOpportunity = true;
+  let stops = 0;
+  const review = createBossDetailReview({
+    client: {
+      details: async () => structuredClone(current),
+      stopTracking: () => {
+        stops++;
+        sent.resolve();
+        return stopReply.promise;
+      },
+    },
+  });
+  await review.refresh();
+  const stopping = review.stop(() => true);
+  await sent.promise;
+  current = { ...current, lifecycle: 'stopped', cycleInProgress: false };
+  const fresh = await review.refresh();
+  assert.equal(fresh.lifecycle, 'stopped');
+  const html = bossDetailReviewView(review.getState());
+  assert.match(html, /等待.*停止|正在停止/);
+  for (const action of ['refresh', 'edit'])
+    assert.doesNotMatch(html, new RegExp(`data-boss-detail-action="${action}"[^>]*disabled`));
+  for (const action of ['not_needed', 'retry'])
+    assert.match(html, new RegExp(`data-boss-detail-action="${action}"[^>]*disabled`));
+  const confirm = () => assert.fail('停止请求返回前不应再次确认操作');
+  await review.stop(confirm);
+  await review.resolve('job_a', 'not_needed', confirm);
+  await review.retry('job_a', confirm);
+  stopReply.resolve();
+  await stopping;
+  assert.equal(stops, 1);
+  assert.match(review.getState().feedback, /已停止/);
+  assert.doesNotMatch(review.getState().error, /.+/);
+  assert.doesNotMatch(
+    bossDetailReviewView(review.getState()),
+    /data-boss-detail-action="not_needed"[^>]*disabled/,
+  );
+});
+
+test('停止前发出的旧刷新迟到时，最终清单保留停止后的核对结果', async () => {
+  const old = Promise.withResolvers();
+  const stopReply = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  let stopped = false;
+  const review = createBossDetailReview({
+    client: {
+      details: () => (stopped ? details() : old.promise),
+      stopTracking: () => {
+        sent.resolve();
+        return stopReply.promise;
+      },
+    },
+  });
+  const refreshing = review.refresh();
+  const stopping = review.stop(() => true);
+  await sent.promise;
+  stopped = true;
+  stopReply.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  old.resolve({ ...details(), lifecycle: 'running', cycleInProgress: true });
+  await Promise.all([refreshing, stopping]);
+  assert.equal(review.getState().details.lifecycle, 'stopped');
+});
+
+test('区分停止命令丢响应与已停止但清单读取失败，刷新仅回读', async () => {
+  for (const replyLost of [true, false]) {
+    let stops = 0;
+    let readFails = true;
+    const review = createBossDetailReview({
+      client: {
+        details: async () => {
+          if (readFails) throw Error('清单读取超时');
+          return details();
+        },
+        stopTracking: async () => {
+          stops++;
+          if (replyLost) throw Error('停止请求超时');
+        },
+      },
+    });
+    await review.stop(() => true);
+    const state = review.getState();
+    assert.equal(state.stale, true);
+    if (replyLost) {
+      assert.match(state.error, /停止结果尚未确认/);
+      assert.doesNotMatch(state.feedback, /已停止/);
+    } else {
+      assert.match(state.feedback, /已停止/);
+      assert.match(state.error, /任务清单.*刷新失败/);
+      assert.doesNotMatch(state.error, /停止结果尚未确认/);
+    }
+    readFails = false;
+    await review.refresh();
+    assert.equal(review.getState().details.lifecycle, 'stopped');
+    assert.equal(review.getState().error, '');
+    assert.equal(stops, 1);
+  }
 });
 
 for (const [original, current] of [
